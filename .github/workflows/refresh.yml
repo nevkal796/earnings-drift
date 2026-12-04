@@ -1,0 +1,42 @@
+name: Daily Data Refresh
+
+on:
+  schedule:
+    - cron: '0 6 * * *'   # 6 AM UTC daily
+  workflow_dispatch:        # allow manual trigger
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    env:
+      DB_HOST:     ${{ secrets.DB_HOST }}
+      DB_PORT:     ${{ secrets.DB_PORT }}
+      DB_NAME:     ${{ secrets.DB_NAME }}
+      DB_USER:     ${{ secrets.DB_USER }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      DB_SSLMODE:  require
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install lightweight dependencies
+        run: |
+          pip install --quiet \
+            psycopg2-binary python-dotenv pandas \
+            yfinance beautifulsoup4 requests
+
+      - name: Fetch new SEC filings
+        run: python -m ingestion.ingest
+
+      - name: Clean new transcripts
+        run: python -m ingestion.clean_all
+
+      - name: Update price windows
+        # NOTE: features/pipeline.py (FinBERT) is skipped here — too heavy for CI.
+        # Run it locally after ingesting new filings: python -m features.pipeline
+        run: python -m prices.returns

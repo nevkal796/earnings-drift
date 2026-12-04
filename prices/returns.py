@@ -117,6 +117,23 @@ def run_price_pipeline():
         time.sleep(0.3)  # be polite to Yahoo Finance
 
     print(f"\nDone. {saved} price snapshots saved, {skipped} skipped.")
+    _write_meta_timestamp()
+
+
+def _write_meta_timestamp():
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO meta (key, value) VALUES ('last_updated', NOW()::text)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """)
+        conn.commit()
+        cur.close()
+        conn.close()
+        print("Meta timestamp updated.")
+    except Exception as e:
+        print(f"Warning: could not update meta timestamp: {e}")
 
 
 if __name__ == "__main__":

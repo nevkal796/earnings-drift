@@ -1,7 +1,9 @@
 import os
+import time
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from datetime import datetime, timezone
 from dash import Dash, dcc, html, Input, Output, State, ALL, ctx, no_update
 from scipy import stats
 from ingestion.loader import get_connection
@@ -33,27 +35,13 @@ CHART_COLORS = [
     "#00BCD4", "#8BC34A", "#FF5722", "#607D8B",
 ]
 
-# Market cap tiers based on approximate market caps (as of mid-2025).
-# Mega >$500B, Large $50-500B, Mid $10-50B, Small <$10B
 MARKET_CAP_TIERS = {
-    "AAPL":  "Mega",   # ~$3.0T
-    "MSFT":  "Mega",   # ~$3.1T
-    "META":  "Mega",   # ~$1.4T
-    "NVDA":  "Mega",   # ~$2.5T
-    "GOOGL": "Mega",   # ~$2.0T
-    "JPM":   "Mega",   # ~$650B
-    "WMT":   "Mega",   # ~$680B
-    "GS":    "Large",  # ~$175B
-    "BAC":   "Large",  # ~$310B
-    "JNJ":   "Large",  # ~$370B
-    "UNH":   "Large",  # ~$480B
-    "PFE":   "Large",  # ~$135B
-    "XOM":   "Large",  # ~$480B
-    "CVX":   "Large",  # ~$280B
-    "COST":  "Large",  # ~$380B
-    "CAT":   "Large",  # ~$175B
-    "BA":    "Large",  # ~$90B
-    "KO":    "Large",  # ~$260B
+    "AAPL":  "Mega",   "MSFT":  "Mega",   "META":  "Mega",
+    "NVDA":  "Mega",   "GOOGL": "Mega",   "JPM":   "Mega",
+    "WMT":   "Mega",   "GS":    "Large",  "BAC":   "Large",
+    "JNJ":   "Large",  "UNH":   "Large",  "PFE":   "Large",
+    "XOM":   "Large",  "CVX":   "Large",  "COST":  "Large",
+    "CAT":   "Large",  "BA":    "Large",  "KO":    "Large",
 }
 
 MKTCAP_ORDER = ["Mega", "Large", "Mid", "Small"]
@@ -75,65 +63,89 @@ PLOT_LAYOUT = dict(
     paper_bgcolor="rgba(0,0,0,0)",
     font=dict(family="Inter", color=TEXT_PRIMARY, size=12),
     hoverlabel=dict(
-        bgcolor=BG_CARD,
-        bordercolor=GREEN,
+        bgcolor=BG_CARD, bordercolor=GREEN,
         font=dict(family="JetBrains Mono", color=TEXT_PRIMARY, size=11),
     ),
     legend=dict(
-        orientation="h",
-        y=-0.18,
+        orientation="h", y=-0.18,
         font=dict(family="JetBrains Mono", size=10, color=TEXT_SECONDARY),
         bgcolor="rgba(0,0,0,0)",
     ),
 )
 
 AXIS_DEFAULTS = dict(
-    gridcolor="rgba(31, 41, 34, 0.6)",
-    gridwidth=0.5,
+    gridcolor="rgba(31, 41, 34, 0.6)", gridwidth=0.5,
     tickfont=dict(family="JetBrains Mono", size=10, color=AXIS_TEXT),
-    linecolor=BORDER,
-    zerolinecolor=ZERO_LINE,
-    zerolinewidth=1,
+    linecolor=BORDER, zerolinecolor=ZERO_LINE, zerolinewidth=1,
 )
 
 
 def axis(title_text: str, **extra) -> dict:
     return dict(
-        title=dict(
-            text=title_text,
-            font=dict(family="Inter", size=11, color=TEXT_SECONDARY),
-        ),
-        **AXIS_DEFAULTS,
-        **extra,
+        title=dict(text=title_text, font=dict(family="Inter", size=11, color=TEXT_SECONDARY)),
+        **AXIS_DEFAULTS, **extra,
     )
+
+
+# ---------------------------------------------------------------------------
+# Data — 30-min TTL in-process cache (single-worker friendly)
+# ---------------------------------------------------------------------------
+_data_cache: dict = {"df": None, "ts": 0.0}
+_CACHE_TTL = 1800  # seconds
+
+
+def get_df() -> pd.DataFrame:
+    now = time.time()
+    if _data_cache["df"] is None or now - _data_cache["ts"] > _CACHE_TTL:
+        _data_cache["df"] = load_data()
+        _data_cache["ts"] = now
+    return _data_cache["df"]
+
+
+def _invalidate_cache():
+    _data_cache["ts"] = 0.0
+
+
+def get_last_updated() -> str:
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM meta WHERE key = 'last_updated'")
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        if row:
+            dt = datetime.fromisoformat(row[0])
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            diff = datetime.now(timezone.utc) - dt
+            hours = int(diff.total_seconds() / 3600)
+            if hours < 1:
+                return "< 1h ago"
+            elif hours < 24:
+                return f"{hours}h ago"
+            else:
+                return f"{hours // 24}d ago"
+    except Exception:
+        pass
+    return "current"
 
 
 def load_data() -> pd.DataFrame:
     conn = get_connection()
     query = """
         SELECT
-            c.ticker,
-            c.sector,
-            f.filed_at,
-            lf.hedging_score,
-            lf.uncertainty_score,
-            lf.specificity_score,
-            lf.fog_index,
-            lf.finbert_positive,
-            lf.finbert_negative,
-            ps.close_price,
-            ps.return_30d,
-            ps.return_60d,
-            ps.return_90d,
-            t.word_count,
-            t.prepared_remarks
+            c.ticker, c.sector, f.filed_at,
+            lf.hedging_score, lf.uncertainty_score, lf.specificity_score,
+            lf.fog_index, lf.finbert_positive, lf.finbert_negative,
+            ps.close_price, ps.return_30d, ps.return_60d, ps.return_90d,
+            t.word_count, t.prepared_remarks
         FROM linguistic_features lf
         JOIN transcripts t ON t.id = lf.transcript_id
         JOIN filings f ON f.id = t.filing_id
         JOIN companies c ON c.id = f.company_id
         JOIN price_snapshots ps
-            ON ps.company_id = c.id
-            AND ps.filing_date = f.filed_at
+            ON ps.company_id = c.id AND ps.filing_date = f.filed_at
         WHERE ps.return_30d IS NOT NULL
         AND lf.hedging_score < 30
         AND lf.fog_index < 35
@@ -149,23 +161,17 @@ def load_data() -> pd.DataFrame:
     df["return_60d_pct"] = (df["return_60d"] * 100).round(2)
     df["return_90d_pct"] = (df["return_90d"] * 100).round(2)
 
-    raw_features = [
-        "hedging_score", "uncertainty_score", "specificity_score",
-        "fog_index", "finbert_positive", "finbert_negative"
-    ]
-    for feature in raw_features:
+    for feature in ["hedging_score", "uncertainty_score", "specificity_score",
+                    "fog_index", "finbert_positive", "finbert_negative"]:
         df[f"{feature}_z"] = df.groupby("ticker")[feature].transform(
             lambda x: (x - x.mean()) / x.std() if x.std() > 0 else 0
         )
 
-    # Derived columns
     df["market_cap_tier"] = df["ticker"].map(MARKET_CAP_TIERS).fillna("Unknown")
-
     diff = df["finbert_positive"] - df["finbert_negative"]
     df["sentiment_band"] = "NEUTRAL"
     df.loc[diff > 0.1,  "sentiment_band"] = "BULL"
     df.loc[diff < -0.1, "sentiment_band"] = "BEAR"
-
     return df
 
 
@@ -182,6 +188,62 @@ FEATURES = {
     "fog_index_z":         "Fog Index (z)",
     "finbert_positive_z":  "FinBERT Positive (z)",
     "finbert_negative_z":  "FinBERT Negative (z)",
+}
+
+# Plain-English descriptions shown below the feature dropdown
+FEATURE_DESCRIPTIONS = {
+    "hedging_score": (
+        "Epistemic hedging terms per 1000 words: 'may', 'could', 'believe', 'approximately', "
+        "'potentially'. High scores signal executive uncertainty about future performance."
+    ),
+    "uncertainty_score": (
+        "Explicit risk and uncertainty terms per 1000 words: 'volatile', 'headwind', "
+        "'pressure', 'challenge', 'risk'. Distinct from hedging — captures stated risk awareness."
+    ),
+    "specificity_score": (
+        "Density of concrete numeric references per 1000 words: dollar figures, percentages, "
+        "guidance ranges, fiscal year mentions. Higher = more precise language. "
+        "Counterintuitively negative in cross-sectional analysis — executives anchoring "
+        "expectations with specific numbers may be setting a low bar."
+    ),
+    "fog_index": (
+        "Gunning Fog Index: 0.4 × (avg sentence length + 100 × % of complex words, 3+ syllables). "
+        "Score 12 = high school level. Score 16+ = college graduate level. "
+        "Evasive or uncertain executives tend to write denser, harder-to-parse prose."
+    ),
+    "finbert_positive": (
+        "FinBERT positive sentiment probability (0–1), averaged across 400-word chunks of the "
+        "prepared remarks section. ProsusAI/finbert, fine-tuned on financial text. "
+        "Positive + Negative + Neutral ≈ 1.0 for each chunk."
+    ),
+    "finbert_negative": (
+        "FinBERT negative sentiment probability (0–1), averaged across 400-word chunks. "
+        "High negative scores indicate forward-looking risk language dominant in the filing."
+    ),
+    "hedging_score_z": (
+        "Hedging score normalized against this company's own historical average "
+        "(z = (x − μ) / σ). Positive = elevated hedging relative to baseline. "
+        "More informative than raw score for detecting behavioral shifts."
+    ),
+    "uncertainty_score_z": "Uncertainty score normalized against this company's own historical average.",
+    "specificity_score_z": "Specificity score normalized against this company's own historical average.",
+    "fog_index_z": "Fog Index normalized against this company's own historical average.",
+    "finbert_positive_z": "FinBERT positive sentiment normalized against this company's own historical average.",
+    "finbert_negative_z": "FinBERT negative sentiment normalized against this company's own historical average.",
+}
+
+# Tooltips for cohort table column headers
+COHORT_COL_TOOLTIPS = {
+    "sym":         "Stock ticker symbol",
+    "name":        "Company full name",
+    "sector":      "Industry sector",
+    "cap":         "Market cap tier: Mega (>$500B), Large ($50–500B)",
+    "sent":        "FinBERT sentiment polarity (positive − negative), most recent filing. Bar = relative magnitude.",
+    "specificity": "Average specificity score — density of concrete numeric references per 1000 words",
+    "drift_30d":   "Average 30-day forward return across all filings in cohort",
+    "fog":         "Average Gunning Fog Index — prose complexity (12 = high school, 16+ = grad level)",
+    "price":       "Most recent closing price at filing date",
+    "delta_pct":   "30-day return % from most recent filing",
 }
 
 
@@ -209,18 +271,10 @@ def compute_findings(data: pd.DataFrame) -> list[dict]:
     return rows
 
 
-def build_ticker_tape_items(data: pd.DataFrame) -> list[tuple]:
-    latest = data.sort_values("filed_at").groupby("ticker").last().reset_index()
-    items = []
-    for _, row in latest.sort_values("ticker").iterrows():
-        is_bull = row["finbert_positive"] > row["finbert_negative"]
-        items.append((
-            row["ticker"],
-            row.get("close_price", None),
-            row["return_30d_pct"],
-            is_bull,
-        ))
-    return items
+def _finding_interpretation(feature_label: str, r: float, horizon: str) -> str:
+    direction = "→ higher" if r > 0 else "→ lower"
+    strength = "strong" if abs(r) > 0.5 else "moderate"
+    return f"{strength} signal {direction} {horizon} returns"
 
 
 def build_findings_table(findings: list[dict]) -> html.Div:
@@ -229,72 +283,96 @@ def build_findings_table(findings: list[dict]) -> html.Div:
             "No significant correlations found (p < 0.05).",
             style={"color": TEXT_SECONDARY, "fontSize": "13px"},
         )
-    return html.Table([
-        html.Thead(html.Tr([
-            html.Th("Feature",    style={"textAlign": "left"}),
-            html.Th("Horizon",    style={"textAlign": "left"}),
-            html.Th("Spearman r", style={"textAlign": "right"}),
-            html.Th("P-Value",    style={"textAlign": "right"}),
-            html.Th("N",          style={"textAlign": "right"}),
+    return html.Div([
+        html.Table([
+            html.Thead(html.Tr([
+                html.Th("Feature",        style={"textAlign": "left"}),
+                html.Th("Horizon",        style={"textAlign": "left"}),
+                html.Th("Spearman r",     style={"textAlign": "right"}),
+                html.Th("P-Value",        style={"textAlign": "right"}),
+                html.Th("N",              style={"textAlign": "right"}),
+                html.Th("Interpretation", style={"textAlign": "left"}),
+            ], style={
+                "background": "rgba(46,204,113,0.08)", "color": GREEN,
+                "fontFamily": "Inter", "fontSize": "10px", "fontWeight": "700",
+                "letterSpacing": "0.1em", "textTransform": "uppercase",
+            })),
+            html.Tbody([
+                html.Tr([
+                    html.Td(row["feature"],
+                            style={"fontFamily": "Inter", "fontSize": "12px",
+                                   "padding": "10px 14px"}),
+                    html.Td(row["horizon"],
+                            style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
+                                   "padding": "10px 14px"}),
+                    html.Td(f"{row['r']:.4f}",
+                            style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
+                                   "textAlign": "right", "padding": "10px 14px",
+                                   "color": GREEN if row["r"] > 0 else RED}),
+                    html.Td(f"{row['p']:.4f}",
+                            style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
+                                   "textAlign": "right", "padding": "10px 14px",
+                                   "color": TEXT_SECONDARY}),
+                    html.Td(str(row["n"]),
+                            style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
+                                   "textAlign": "right", "padding": "10px 14px"}),
+                    html.Td(_finding_interpretation(row["feature"], row["r"], row["horizon"]),
+                            style={"fontFamily": "Inter", "fontSize": "11px",
+                                   "padding": "10px 14px", "color": TEXT_SECONDARY,
+                                   "fontStyle": "italic"}),
+                ], style={"borderBottom": f"1px solid {BORDER}", "color": TEXT_PRIMARY})
+                for row in findings
+            ]),
+        ], style={"width": "100%", "borderCollapse": "collapse", "fontSize": "12px"}),
+
+        # Methodology note
+        html.Div([
+            html.Div("METHODOLOGY", style={
+                "fontFamily": "JetBrains Mono", "fontSize": "10px", "fontWeight": "700",
+                "color": NEUTRAL, "letterSpacing": "0.12em", "textTransform": "uppercase",
+                "marginBottom": "10px",
+            }),
+            html.P(
+                "Spearman rank correlation measures monotonic relationships without assuming linearity. "
+                "It compares the ranked ordering of two variables rather than their raw values, making it "
+                "robust to outliers.",
+                style={"fontFamily": "Inter", "fontSize": "12px", "color": TEXT_SECONDARY,
+                       "lineHeight": "1.7", "margin": "0 0 8px 0"}
+            ),
+            html.P(
+                "P < 0.05 means there is less than a 5% probability of observing this correlation by random chance. "
+                "With 9–14 observations per company, per-company findings are directionally interesting "
+                "but should not be treated as strong predictive signals. Cross-sectional (all-company) "
+                "correlations use n=56 total observations.",
+                style={"fontFamily": "Inter", "fontSize": "12px", "color": TEXT_SECONDARY,
+                       "lineHeight": "1.7", "margin": "0"}
+            ),
         ], style={
-            "background": "rgba(46,204,113,0.08)",
-            "color": GREEN,
-            "fontFamily": "Inter",
-            "fontSize": "10px",
-            "fontWeight": "700",
-            "letterSpacing": "0.1em",
-            "textTransform": "uppercase",
-        })),
-        html.Tbody([
-            html.Tr([
-                html.Td(row["feature"],
-                        style={"fontFamily": "Inter", "fontSize": "12px",
-                               "padding": "10px 14px"}),
-                html.Td(row["horizon"],
-                        style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
-                               "padding": "10px 14px"}),
-                html.Td(f"{row['r']:.4f}",
-                        style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
-                               "textAlign": "right", "padding": "10px 14px",
-                               "color": GREEN if row["r"] > 0 else RED}),
-                html.Td(f"{row['p']:.4f}",
-                        style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
-                               "textAlign": "right", "padding": "10px 14px",
-                               "color": TEXT_SECONDARY}),
-                html.Td(str(row["n"]),
-                        style={"fontFamily": "JetBrains Mono", "fontSize": "12px",
-                               "textAlign": "right", "padding": "10px 14px"}),
-            ], style={"borderBottom": f"1px solid {BORDER}", "color": TEXT_PRIMARY})
-            for row in findings
-        ]),
-    ], style={"width": "100%", "borderCollapse": "collapse", "fontSize": "12px"})
+            "marginTop": "24px",
+            "padding": "16px 20px",
+            "background": "rgba(46,204,113,0.03)",
+            "border": f"1px solid {BORDER}",
+            "borderLeft": f"3px solid {NEUTRAL}",
+            "borderRadius": "6px",
+        }),
+    ])
 
 
 def build_metric_card(label: str, value: str, color: str = GREEN) -> html.Div:
     return html.Div([
         html.Div(label, style={
-            "fontFamily": "Inter",
-            "fontSize": "10px",
-            "fontWeight": "600",
-            "color": NEUTRAL,
-            "textTransform": "uppercase",
-            "letterSpacing": "0.08em",
+            "fontFamily": "Inter", "fontSize": "10px", "fontWeight": "600",
+            "color": NEUTRAL, "textTransform": "uppercase", "letterSpacing": "0.08em",
             "marginBottom": "8px",
         }),
         html.Div(value, style={
-            "fontFamily": "JetBrains Mono",
-            "fontSize": "26px",
-            "color": color,
-            "fontWeight": "400",
+            "fontFamily": "JetBrains Mono", "fontSize": "26px",
+            "color": color, "fontWeight": "400",
         }),
     ], style={
-        "background": BG_CARD,
-        "border": f"1px solid {BORDER}",
-        "borderBottom": f"2px solid {GREEN}",
-        "borderRadius": "8px",
-        "padding": "14px 18px",
-        "flex": "1",
-        "minWidth": "120px",
+        "background": BG_CARD, "border": f"1px solid {BORDER}",
+        "borderBottom": f"2px solid {GREEN}", "borderRadius": "8px",
+        "padding": "14px 18px", "flex": "1", "minWidth": "120px",
     })
 
 
@@ -308,26 +386,16 @@ def build_headline_metric_card(label: str, value: str, color: str = GREEN) -> ht
 def _panel_header(label: str, counter_id: str) -> html.Div:
     return html.Div([
         html.Span(label, style={
-            "fontFamily": "JetBrains Mono",
-            "fontSize": "10px",
-            "fontWeight": "500",
-            "color": TEXT_SECONDARY,
-            "textTransform": "uppercase",
-            "letterSpacing": "0.12em",
+            "fontFamily": "JetBrains Mono", "fontSize": "10px", "fontWeight": "500",
+            "color": TEXT_SECONDARY, "textTransform": "uppercase", "letterSpacing": "0.12em",
         }),
         html.Span(id=counter_id, style={
-            "fontFamily": "JetBrains Mono",
-            "fontSize": "10px",
-            "color": GREEN,
-            "letterSpacing": "0.06em",
+            "fontFamily": "JetBrains Mono", "fontSize": "10px",
+            "color": GREEN, "letterSpacing": "0.06em",
         }),
     ], style={
-        "display": "flex",
-        "justifyContent": "space-between",
-        "alignItems": "center",
-        "marginBottom": "12px",
-        "paddingBottom": "10px",
-        "borderBottom": f"1px solid {BORDER}",
+        "display": "flex", "justifyContent": "space-between", "alignItems": "center",
+        "marginBottom": "12px", "paddingBottom": "10px", "borderBottom": f"1px solid {BORDER}",
     })
 
 
@@ -350,7 +418,6 @@ COHORT_COLS = [
 
 
 def build_cohort_df(filtered: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate per-company stats from the filtered dataframe."""
     latest = filtered.sort_values("filed_at").groupby("ticker").last().reset_index()
     agg = filtered.groupby("ticker").agg(
         specificity=("specificity_score", "mean"),
@@ -378,20 +445,13 @@ def _sent_cell(sent: float, max_abs: float) -> html.Td:
             "fontFamily": "JetBrains Mono", "fontSize": "11px",
             "color": color, "marginBottom": "4px",
         }),
-        html.Div(
-            html.Div(style={
-                "width": f"{pct:.0f}%",
-                "height": "100%",
-                "background": color,
-                "borderRadius": "1px",
-            }),
-            style={
-                "background": "rgba(255,255,255,0.06)",
-                "height": "3px",
-                "borderRadius": "2px",
-                "width": "72px",
-            },
-        ),
+        html.Div(html.Div(style={
+            "width": f"{pct:.0f}%", "height": "100%",
+            "background": color, "borderRadius": "1px",
+        }), style={
+            "background": "rgba(255,255,255,0.06)",
+            "height": "3px", "borderRadius": "2px", "width": "72px",
+        }),
     ], style={"padding": "10px 12px", "verticalAlign": "middle", "minWidth": "90px"})
 
 
@@ -402,7 +462,6 @@ def build_cohort_rows(tbl: pd.DataFrame, sort_col: str, sort_dir: str,
         tbl = tbl.sort_values(sort_col, ascending=ascending, na_position="last")
 
     max_abs_sent = tbl["sent"].abs().max() or 1
-
     rows = []
     for _, row in tbl.iterrows():
         ticker    = row["ticker"]
@@ -414,17 +473,15 @@ def build_cohort_rows(tbl: pd.DataFrame, sort_col: str, sort_dir: str,
         delta_arr = "▲" if delta >= 0 else "▼"
         row_bg    = "rgba(46,204,113,0.06)" if is_sel else "transparent"
 
-        tr = html.Tr([
+        rows.append(html.Tr([
             html.Td(ticker, style={
                 "fontFamily": "Inter", "fontWeight": "700",
-                "fontSize": "12px", "color": TEXT_PRIMARY,
-                "padding": "10px 12px",
+                "fontSize": "12px", "color": TEXT_PRIMARY, "padding": "10px 12px",
             }),
             html.Td(row["name"], style={
-                "fontFamily": "Inter", "fontSize": "11px",
-                "color": TEXT_SECONDARY, "padding": "10px 12px",
-                "whiteSpace": "nowrap", "maxWidth": "140px",
-                "overflow": "hidden", "textOverflow": "ellipsis",
+                "fontFamily": "Inter", "fontSize": "11px", "color": TEXT_SECONDARY,
+                "padding": "10px 12px", "whiteSpace": "nowrap",
+                "maxWidth": "140px", "overflow": "hidden", "textOverflow": "ellipsis",
             }),
             html.Td(row["sector"], style={
                 "fontFamily": "Inter", "fontSize": "11px",
@@ -449,10 +506,8 @@ def build_cohort_rows(tbl: pd.DataFrame, sort_col: str, sort_dir: str,
             }),
             html.Td(
                 f"${row['price']:.2f}" if pd.notna(row["price"]) else "—",
-                style={
-                    "fontFamily": "JetBrains Mono", "fontSize": "11px",
-                    "color": TEXT_PRIMARY, "padding": "10px 12px",
-                },
+                style={"fontFamily": "JetBrains Mono", "fontSize": "11px",
+                       "color": TEXT_PRIMARY, "padding": "10px 12px"},
             ),
             html.Td(f"{delta_arr} {abs(delta):.1f}%", style={
                 "fontFamily": "JetBrains Mono", "fontSize": "11px",
@@ -468,16 +523,14 @@ def build_cohort_rows(tbl: pd.DataFrame, sort_col: str, sort_dir: str,
             "transition": "background 120ms ease",
         },
         className="cohort-row",
-        )
-        rows.append(tr)
+        ))
     return rows
 
 
 def build_keyword_pills(freq: dict[str, int]) -> html.Div:
     if not freq:
         return html.Div("No term data available for this cohort.", style={
-            "fontFamily": "Inter", "fontSize": "13px", "color": NEUTRAL,
-            "padding": "20px",
+            "fontFamily": "Inter", "fontSize": "13px", "color": NEUTRAL, "padding": "20px",
         })
     max_count = max(freq.values()) if freq else 1
     pills = []
@@ -488,75 +541,32 @@ def build_keyword_pills(freq: dict[str, int]) -> html.Div:
             color, border = RED, "rgba(231,76,60,0.35)"
         else:
             color, border = NEUTRAL, "rgba(107,114,128,0.35)"
-        # Font size 13–20px interpolated by relative frequency
         size = 13 + (count / max_count) * 7
+        rgb = tuple(int(color[i:i+2], 16) for i in (1, 3, 5))
         pills.append(html.Span(
             f"{term} ×{count}",
             style={
-                "fontFamily": "JetBrains Mono",
-                "fontSize": f"{size:.1f}px",
-                "color": color,
-                "border": f"1px solid {border}",
-                "borderRadius": "4px",
-                "padding": "4px 10px",
-                "display": "inline-block",
-                "lineHeight": "1.4",
-                "background": f"rgba({','.join(str(int(color[i:i+2], 16)) for i in (1, 3, 5))},0.06)",
+                "fontFamily": "JetBrains Mono", "fontSize": f"{size:.1f}px", "color": color,
+                "border": f"1px solid {border}", "borderRadius": "4px",
+                "padding": "4px 10px", "display": "inline-block", "lineHeight": "1.4",
+                "background": f"rgba({rgb[0]},{rgb[1]},{rgb[2]},0.06)",
             },
         ))
-    return html.Div(pills, style={
-        "display": "flex",
-        "flexWrap": "wrap",
-        "gap": "8px",
-        "padding": "20px",
-    })
+    return html.Div(pills, style={"display": "flex", "flexWrap": "wrap", "gap": "8px", "padding": "20px"})
 
 
 # ---------------------------------------------------------------------------
-# Bootstrap data
+# Bootstrap data at startup
 # ---------------------------------------------------------------------------
-df = load_data()
+df = get_df()   # warms cache; used for static layout elements below
 TICKERS = sorted(df["ticker"].unique())
-FINDINGS = compute_findings(df)
-TAPE_ITEMS = build_ticker_tape_items(df)
-
 ALL_SECTORS = sorted(df["sector"].dropna().unique())
 ALL_MKTCAP_TIERS = [t for t in MKTCAP_ORDER if t in df["market_cap_tier"].unique()]
-
-# Sector → sorted ticker list (for expandable tree)
 SECTOR_TICKERS = {
     sector: sorted(group["ticker"].unique())
     for sector, group in df.groupby("sector")
 }
 
-# Headline stats (specificity_score vs return_30d_pct, all companies)
-_hl_clean = df[["specificity_score", "return_30d_pct"]].dropna()
-_hl_corr, _hl_p = (
-    stats.spearmanr(_hl_clean["specificity_score"], _hl_clean["return_30d_pct"])
-    if len(_hl_clean) > 3 else (0, 1)
-)
-_hl_median = _hl_clean["specificity_score"].median()
-_hl_correct = (
-    ((_hl_clean["specificity_score"] > _hl_median) & (_hl_clean["return_30d_pct"] > 0))
-    | ((_hl_clean["specificity_score"] <= _hl_median) & (_hl_clean["return_30d_pct"] <= 0))
-).sum()
-_hl_win_rate = (_hl_correct / len(_hl_clean) * 100) if len(_hl_clean) > 0 else 0
-_hl_p_color = GREEN if _hl_p < 0.05 else RED
-_hl_direction = "positively" if _hl_corr > 0 else "negatively"
-
-HEADLINE_SUMMARY = (
-    f"When companies use more specific numeric language in 8-K filings, "
-    f"their stock returns over the next 30 days are {_hl_direction} correlated "
-    f"(Spearman r = {_hl_corr:.3f}, p = {_hl_p:.4f}, n = {len(_hl_clean)})."
-)
-HEADLINE_CARDS = [
-    build_headline_metric_card("Spearman r", f"{_hl_corr:.4f}"),
-    build_headline_metric_card("P-Value", f"{_hl_p:.4f}", _hl_p_color),
-    build_headline_metric_card("Win Rate", f"{_hl_win_rate:.1f}%"),
-    build_headline_metric_card("N", str(len(_hl_clean))),
-]
-
-# Research window
 _min_q = df["filed_at"].min()
 _max_q = df["filed_at"].max()
 
@@ -568,54 +578,39 @@ HERO_SUBHEAD = (
     f"{df['filed_at'].nunique()} SEC 8-K filings analyzed across "
     f"{df['ticker'].nunique()} companies since "
     f"{_min_q.strftime('%B %Y')}, scoring hedging language, numeric specificity, "
-    f"and sentiment -- then mapped against 30/60/90-day forward returns."
+    f"and sentiment — then mapped against 30/60/90-day forward returns."
 )
 
-# Ticker tape spans
-def _make_tape_spans(items):
+def _make_tape_spans(data: pd.DataFrame):
+    latest = data.sort_values("filed_at").groupby("ticker").last().reset_index()
     spans = []
-    for ticker, close, ret30, is_bull in items:
+    for _, row in latest.sort_values("ticker").iterrows():
+        is_bull = row["finbert_positive"] > row["finbert_negative"]
         arrow = "▲" if is_bull else "▼"
         css_cls = "ticker-item ticker-item--bull" if is_bull else "ticker-item ticker-item--bear"
-        close_str = f"${close:.2f}" if close is not None else "--"
-        ret_str = f"{ret30:+.1f}%" if ret30 is not None else "--"
-        spans.append(html.Span(f"{arrow} {ticker}  {close_str}  {ret_str}", className=css_cls))
+        close_str = f"${row['close_price']:.2f}" if pd.notna(row.get("close_price")) else "--"
+        ret_str = f"{row['return_30d_pct']:+.1f}%" if pd.notna(row.get("return_30d_pct")) else "--"
+        spans.append(html.Span(f"{arrow} {row['ticker']}  {close_str}  {ret_str}", className=css_cls))
         spans.append(html.Span("  ·  ", className="ticker-separator"))
     return spans
 
-_tape_spans = _make_tape_spans(TAPE_ITEMS) * 3
+_tape_spans = _make_tape_spans(df) * 3
 
 # ---------------------------------------------------------------------------
 # Tab styles
 # ---------------------------------------------------------------------------
 TAB_STYLE = {
-    "fontFamily": "JetBrains Mono",
-    "fontSize": "11px",
-    "letterSpacing": "0.1em",
-    "color": TEXT_SECONDARY,
-    "background": BG_CARD,
-    "border": f"1px solid {BORDER}",
-    "borderBottom": "none",
-    "padding": "10px 24px",
-    "textTransform": "uppercase",
+    "fontFamily": "JetBrains Mono", "fontSize": "11px", "letterSpacing": "0.1em",
+    "color": TEXT_SECONDARY, "background": BG_CARD, "border": f"1px solid {BORDER}",
+    "borderBottom": "none", "padding": "10px 24px", "textTransform": "uppercase",
 }
 TAB_SELECTED_STYLE = {
-    **TAB_STYLE,
-    "color": GREEN,
-    "borderTop": f"2px solid {GREEN}",
-    "background": BG_OBSIDIAN,
+    **TAB_STYLE, "color": GREEN, "borderTop": f"2px solid {GREEN}", "background": BG_OBSIDIAN,
 }
 
-# ---------------------------------------------------------------------------
-# Shared panel card style
-# ---------------------------------------------------------------------------
 PANEL_CARD = {
-    "background": BG_CARD,
-    "border": f"1px solid {BORDER}",
-    "borderRadius": "8px",
-    "padding": "16px",
-    "flex": "1",
-    "minWidth": "180px",
+    "background": BG_CARD, "border": f"1px solid {BORDER}",
+    "borderRadius": "8px", "padding": "16px", "flex": "1", "minWidth": "180px",
 }
 
 # ---------------------------------------------------------------------------
@@ -623,6 +618,9 @@ PANEL_CARD = {
 # ---------------------------------------------------------------------------
 app.layout = html.Div([
 
+    # Auto-refresh every 30 min
+    dcc.Interval(id="refresh-interval", interval=30 * 60 * 1000, n_intervals=0),
+    dcc.Store(id="data-ts", data=0),
     dcc.Store(id="selected-ticker", data=None),
     dcc.Store(id="cohort-sort", data={"col": "drift_30d", "dir": "desc"}),
 
@@ -638,6 +636,9 @@ app.layout = html.Div([
             html.Div([
                 html.Span("■ ", style={"fontSize": "9px"}),
                 html.Span(f"RESEARCH WINDOW  ·  {RESEARCH_WINDOW}"),
+                html.Span(" · ", style={"color": NEUTRAL, "margin": "0 6px"}),
+                html.Span("UPDATED ", style={"color": NEUTRAL}),
+                html.Span(id="last-updated-text", children="…", style={"color": GREEN}),
             ], className="research-badge"),
             html.H1([
                 html.Span("Read the filing.", className="hero-line-white"),
@@ -657,46 +658,50 @@ app.layout = html.Div([
             value="headline",
             children=[
 
-                # ── TAB 1: Headline ──────────────────────────────────────
+                # ── TAB 1: Overview ──────────────────────────────────────
                 dcc.Tab(
-                    label="Headline",
+                    label="Overview",
                     value="headline",
                     style=TAB_STYLE,
                     selected_style=TAB_SELECTED_STYLE,
                     children=[html.Div([
 
-                        html.Div("01 / KEY FINDING", className="section-eyebrow"),
-
-                        html.Div(HEADLINE_SUMMARY, style={
-                            "fontFamily": "Inter",
-                            "fontSize": "15px",
-                            "color": TEXT_PRIMARY,
-                            "lineHeight": "1.7",
-                            "background": BG_CARD,
-                            "border": f"1px solid {BORDER}",
-                            "borderLeft": f"3px solid {GREEN}",
-                            "borderRadius": "6px",
-                            "padding": "16px 20px",
-                            "marginBottom": "24px",
+                        # Research question
+                        html.Div("01 / OVERVIEW", className="section-eyebrow"),
+                        html.Div([
+                            html.Div("RESEARCH QUESTION", style={
+                                "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                                "fontWeight": "700", "color": GREEN,
+                                "letterSpacing": "0.12em", "textTransform": "uppercase",
+                                "marginBottom": "10px",
+                            }),
+                            html.P(
+                                "Do measurable shifts in executive language — hedging frequency, "
+                                "numeric specificity, prose complexity, and sentiment — predict how "
+                                "a stock moves in the 30, 60, and 90 days after an earnings filing?",
+                                style={
+                                    "fontFamily": "Inter", "fontSize": "15px",
+                                    "color": TEXT_PRIMARY, "lineHeight": "1.75",
+                                    "margin": "0 0 10px 0",
+                                }
+                            ),
+                            html.P(
+                                "Each filing is scored on five linguistic dimensions using the Loughran-McDonald "
+                                "financial lexicon and FinBERT (a BERT model fine-tuned on financial text). "
+                                "Scores are correlated with forward stock returns using Spearman rank correlation.",
+                                style={
+                                    "fontFamily": "Inter", "fontSize": "13px",
+                                    "color": TEXT_SECONDARY, "lineHeight": "1.7", "margin": "0",
+                                }
+                            ),
+                        ], style={
+                            "background": BG_CARD, "border": f"1px solid {BORDER}",
+                            "borderLeft": f"3px solid {GREEN}", "borderRadius": "6px",
+                            "padding": "20px 24px", "marginBottom": "24px",
                         }),
 
-                        html.Div(HEADLINE_CARDS, style={
-                            "display": "flex",
-                            "gap": "12px",
-                            "flexWrap": "wrap",
-                            "marginBottom": "12px",
-                        }),
-
-                        html.Div(
-                            "Specificity Score vs 30-day return  ·  all companies  ·  p < 0.05 threshold",
-                            style={
-                                "fontFamily": "JetBrains Mono",
-                                "fontSize": "10px",
-                                "color": NEUTRAL,
-                                "letterSpacing": "0.06em",
-                                "marginTop": "8px",
-                            }
-                        ),
+                        # Dynamic overview cards + top finding
+                        html.Div(id="overview-content"),
 
                     ], className="tab-fade-in", style={"paddingBottom": "40px", "paddingTop": "28px"})],
                 ),
@@ -709,62 +714,42 @@ app.layout = html.Div([
                     selected_style=TAB_SELECTED_STYLE,
                     children=[html.Div([
 
-                        # Section header
                         html.Div("01 / COHORT", className="section-eyebrow",
                                  style={"marginTop": "28px"}),
                         html.H2("Shape the cohort", style={
-                            "fontFamily": "Inter",
-                            "fontSize": "28px",
-                            "fontWeight": "700",
-                            "color": TEXT_PRIMARY,
-                            "margin": "6px 0 8px 0",
-                            "letterSpacing": "-0.01em",
+                            "fontFamily": "Inter", "fontSize": "28px", "fontWeight": "700",
+                            "color": TEXT_PRIMARY, "margin": "6px 0 8px 0", "letterSpacing": "-0.01em",
                         }),
                         html.P(
                             "Filter the universe by sector, market cap, and sentiment band. "
-                            "Charts update live.",
-                            style={
-                                "fontFamily": "Inter",
-                                "fontSize": "16px",
-                                "color": TEXT_SECONDARY,
-                                "margin": "0 0 24px 0",
-                            }
+                            "All charts update live as you change the filters.",
+                            style={"fontFamily": "Inter", "fontSize": "16px",
+                                   "color": TEXT_SECONDARY, "margin": "0 0 24px 0"}
                         ),
 
                         # Four filter panels
                         html.Div([
 
-                            # PANEL 1 — SECTOR (expandable company tree)
+                            # PANEL 1 — SECTOR
                             html.Div([
                                 _panel_header("SECTOR", "sector-counter"),
                                 html.Div([
                                     html.Details([
                                         html.Summary([
                                             html.Span(sector, className="sector-tree-label"),
-                                            html.Span(
-                                                f"{len(tickers)}",
-                                                className="sector-tree-count",
-                                            ),
+                                            html.Span(f"{len(tickers)}", className="sector-tree-count"),
                                         ], className="sector-tree-summary"),
                                         dcc.Checklist(
                                             id={"type": "company-filter", "index": sector},
-                                            options=[{"label": f" {t}", "value": t}
-                                                     for t in tickers],
+                                            options=[{"label": f" {t}", "value": t} for t in tickers],
                                             value=tickers,
                                             className="filter-checklist company-checklist",
                                             labelStyle={
-                                                "display": "flex",
-                                                "alignItems": "center",
-                                                "color": TEXT_SECONDARY,
-                                                "fontFamily": "JetBrains Mono",
-                                                "fontSize": "11px",
-                                                "marginBottom": "4px",
-                                                "cursor": "pointer",
+                                                "display": "flex", "alignItems": "center",
+                                                "color": TEXT_SECONDARY, "fontFamily": "JetBrains Mono",
+                                                "fontSize": "11px", "marginBottom": "4px", "cursor": "pointer",
                                             },
-                                            inputStyle={
-                                                "accentColor": GREEN,
-                                                "marginRight": "8px",
-                                            },
+                                            inputStyle={"accentColor": GREEN, "marginRight": "8px"},
                                         ),
                                     ], className="sector-tree-item")
                                     for sector, tickers in sorted(SECTOR_TICKERS.items())
@@ -774,20 +759,18 @@ app.layout = html.Div([
                             # PANEL 2 — MARKET CAP
                             html.Div([
                                 _panel_header("MARKET CAP", "mktcap-counter"),
+                                html.P("Mega >$500B · Large $50–500B",
+                                       style={"fontFamily": "Inter", "fontSize": "11px",
+                                              "color": NEUTRAL, "margin": "0 0 10px 0"}),
                                 dcc.Checklist(
                                     id="mktcap-filter",
-                                    options=[{"label": f"  {t}", "value": t}
-                                             for t in ALL_MKTCAP_TIERS],
+                                    options=[{"label": f"  {t}", "value": t} for t in ALL_MKTCAP_TIERS],
                                     value=ALL_MKTCAP_TIERS,
                                     className="filter-checklist",
                                     labelStyle={
-                                        "display": "flex",
-                                        "alignItems": "center",
-                                        "color": TEXT_PRIMARY,
-                                        "fontFamily": "Inter",
-                                        "fontSize": "12px",
-                                        "marginBottom": "6px",
-                                        "cursor": "pointer",
+                                        "display": "flex", "alignItems": "center",
+                                        "color": TEXT_PRIMARY, "fontFamily": "Inter",
+                                        "fontSize": "12px", "marginBottom": "6px", "cursor": "pointer",
                                     },
                                     inputStyle={"accentColor": GREEN, "marginRight": "8px"},
                                 ),
@@ -797,161 +780,117 @@ app.layout = html.Div([
                             html.Div([
                                 html.Div([
                                     html.Span("SENTIMENT BAND", style={
-                                        "fontFamily": "JetBrains Mono",
-                                        "fontSize": "10px",
-                                        "fontWeight": "500",
-                                        "color": TEXT_SECONDARY,
-                                        "textTransform": "uppercase",
-                                        "letterSpacing": "0.12em",
+                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                                        "fontWeight": "500", "color": TEXT_SECONDARY,
+                                        "textTransform": "uppercase", "letterSpacing": "0.12em",
                                     }),
-                                ], style={
-                                    "marginBottom": "12px",
-                                    "paddingBottom": "10px",
-                                    "borderBottom": f"1px solid {BORDER}",
-                                }),
-                                html.Div(
-                                    dcc.RadioItems(
-                                        id="sentiment-filter",
-                                        options=[
-                                            {"label": "ALL",     "value": "ALL"},
-                                            {"label": "BULL",    "value": "BULL"},
-                                            {"label": "NEUTRAL", "value": "NEUTRAL"},
-                                            {"label": "BEAR",    "value": "BEAR"},
-                                        ],
-                                        value="ALL",
-                                        inline=False,
-                                    ),
-                                    className="pill-filter",
-                                ),
+                                ], style={"marginBottom": "12px", "paddingBottom": "10px",
+                                          "borderBottom": f"1px solid {BORDER}"}),
+                                html.P("FinBERT polarity: BULL > +0.1 · BEAR < −0.1",
+                                       style={"fontFamily": "Inter", "fontSize": "11px",
+                                              "color": NEUTRAL, "margin": "0 0 10px 0"}),
+                                html.Div(dcc.RadioItems(
+                                    id="sentiment-filter",
+                                    options=[
+                                        {"label": "ALL",     "value": "ALL"},
+                                        {"label": "BULL",    "value": "BULL"},
+                                        {"label": "NEUTRAL", "value": "NEUTRAL"},
+                                        {"label": "BEAR",    "value": "BEAR"},
+                                    ],
+                                    value="ALL",
+                                    inline=False,
+                                ), className="pill-filter"),
                             ], style=PANEL_CARD),
 
                             # PANEL 4 — RETURN HORIZON
                             html.Div([
                                 html.Div([
                                     html.Span("HORIZON", style={
-                                        "fontFamily": "JetBrains Mono",
-                                        "fontSize": "10px",
-                                        "fontWeight": "500",
-                                        "color": TEXT_SECONDARY,
-                                        "textTransform": "uppercase",
-                                        "letterSpacing": "0.12em",
+                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                                        "fontWeight": "500", "color": TEXT_SECONDARY,
+                                        "textTransform": "uppercase", "letterSpacing": "0.12em",
                                     }),
-                                ], style={
-                                    "marginBottom": "12px",
-                                    "paddingBottom": "10px",
-                                    "borderBottom": f"1px solid {BORDER}",
-                                }),
-                                html.Div(
-                                    dcc.RadioItems(
-                                        id="return-horizon",
-                                        options=[
-                                            {"label": "30D", "value": "return_30d_pct"},
-                                            {"label": "60D", "value": "return_60d_pct"},
-                                            {"label": "90D", "value": "return_90d_pct"},
-                                        ],
-                                        value="return_30d_pct",
-                                        inline=False,
-                                    ),
-                                    className="pill-filter",
-                                ),
+                                ], style={"marginBottom": "12px", "paddingBottom": "10px",
+                                          "borderBottom": f"1px solid {BORDER}"}),
+                                html.P("Calendar days after filing date",
+                                       style={"fontFamily": "Inter", "fontSize": "11px",
+                                              "color": NEUTRAL, "margin": "0 0 10px 0"}),
+                                html.Div(dcc.RadioItems(
+                                    id="return-horizon",
+                                    options=[
+                                        {"label": "30D", "value": "return_30d_pct"},
+                                        {"label": "60D", "value": "return_60d_pct"},
+                                        {"label": "90D", "value": "return_90d_pct"},
+                                    ],
+                                    value="return_30d_pct",
+                                    inline=False,
+                                ), className="pill-filter"),
                             ], style=PANEL_CARD),
 
-                        ], style={
-                            "display": "flex",
-                            "gap": "12px",
-                            "flexWrap": "wrap",
-                            "marginBottom": "28px",
-                        }),
+                        ], style={"display": "flex", "gap": "12px", "flexWrap": "wrap",
+                                  "marginBottom": "28px"}),
 
                         # ── 02 / Cohort table ────────────────────────────
                         html.Div([
                             html.Div("02 / COHORT TABLE", className="section-eyebrow"),
                             html.P(
-                                "Sortable readout of the active cohort. "
-                                "Click a row to highlight it in the charts below.",
-                                style={
-                                    "fontFamily": "Inter", "fontSize": "13px",
-                                    "color": TEXT_SECONDARY, "margin": "4px 0 16px 0",
-                                }
+                                "One row per company. Values are averaged across all filings in the active cohort. "
+                                "Click a column header to sort. Click a row to highlight it in the charts below. "
+                                "Hover column headers for metric definitions.",
+                                style={"fontFamily": "Inter", "fontSize": "13px",
+                                       "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
                             ),
                             html.Div([
-                                # Panel header row
                                 html.Div([
-                                    html.Span(
-                                        id="cohort-universe-header",
-                                        style={
-                                            "fontFamily": "JetBrains Mono",
-                                            "fontSize": "11px",
-                                            "color": TEXT_PRIMARY,
-                                            "letterSpacing": "0.08em",
-                                        },
-                                    ),
+                                    html.Span(id="cohort-universe-header", style={
+                                        "fontFamily": "JetBrains Mono", "fontSize": "11px",
+                                        "color": TEXT_PRIMARY, "letterSpacing": "0.08em",
+                                    }),
                                     html.Div([
-                                        html.Span(
-                                            RESEARCH_WINDOW,
-                                            style={
-                                                "fontFamily": "JetBrains Mono",
-                                                "fontSize": "10px",
-                                                "color": GREEN,
-                                                "border": f"1px solid rgba(46,204,113,0.3)",
-                                                "borderRadius": "3px",
-                                                "padding": "2px 8px",
-                                                "marginRight": "12px",
-                                            },
-                                        ),
+                                        html.Span(RESEARCH_WINDOW, style={
+                                            "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                                            "color": GREEN, "border": f"1px solid rgba(46,204,113,0.3)",
+                                            "borderRadius": "3px", "padding": "2px 8px", "marginRight": "12px",
+                                        }),
                                         html.Button(
-                                            "Show all companies",
-                                            id="clear-selection-btn",
-                                            n_clicks=0,
+                                            "Show all companies", id="clear-selection-btn", n_clicks=0,
                                             style={
-                                                "fontFamily": "JetBrains Mono",
-                                                "fontSize": "10px",
-                                                "color": NEUTRAL,
-                                                "background": "none",
-                                                "border": "none",
-                                                "cursor": "pointer",
-                                                "textDecoration": "underline",
-                                                "padding": "0",
-                                                "letterSpacing": "0.04em",
+                                                "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                                                "color": NEUTRAL, "background": "none", "border": "none",
+                                                "cursor": "pointer", "textDecoration": "underline",
+                                                "padding": "0", "letterSpacing": "0.04em",
                                             },
                                         ),
                                     ], style={"display": "flex", "alignItems": "center"}),
                                 ], style={
-                                    "display": "flex",
-                                    "justifyContent": "space-between",
-                                    "alignItems": "center",
-                                    "padding": "12px 16px",
+                                    "display": "flex", "justifyContent": "space-between",
+                                    "alignItems": "center", "padding": "12px 16px",
                                     "borderBottom": f"1px solid {BORDER}",
                                 }),
-                                # Table
                                 html.Div([
                                     html.Table([
-                                        html.Thead(
-                                            html.Tr([
-                                                html.Th(
-                                                    html.Button(
-                                                        col_label,
-                                                        id={"type": "sort-btn", "index": col_key},
-                                                        n_clicks=0,
-                                                        className="sort-btn",
-                                                    ),
-                                                    style={"padding": "0", "whiteSpace": "nowrap"},
-                                                )
-                                                for col_label, col_key in COHORT_COLS
-                                            ], style={
-                                                "background": "rgba(46,204,113,0.05)",
-                                                "borderBottom": f"1px solid {BORDER}",
-                                            }),
-                                        ),
+                                        html.Thead(html.Tr([
+                                            html.Th(
+                                                html.Button(
+                                                    col_label,
+                                                    id={"type": "sort-btn", "index": col_key},
+                                                    n_clicks=0,
+                                                    className="sort-btn",
+                                                    title=COHORT_COL_TOOLTIPS.get(col_key, ""),
+                                                ),
+                                                style={"padding": "0", "whiteSpace": "nowrap"},
+                                            )
+                                            for col_label, col_key in COHORT_COLS
+                                        ], style={
+                                            "background": "rgba(46,204,113,0.05)",
+                                            "borderBottom": f"1px solid {BORDER}",
+                                        })),
                                         html.Tbody(id="cohort-table-body"),
                                     ], style={"width": "100%", "borderCollapse": "collapse"}),
                                 ], style={"overflowX": "auto"}),
                             ], style={
-                                "background": BG_CARD,
-                                "border": f"1px solid {BORDER}",
-                                "borderRadius": "8px",
-                                "overflow": "hidden",
-                                "marginBottom": "28px",
+                                "background": BG_CARD, "border": f"1px solid {BORDER}",
+                                "borderRadius": "8px", "overflow": "hidden", "marginBottom": "28px",
                             }),
                         ]),
 
@@ -959,47 +898,28 @@ app.layout = html.Div([
                         html.Div([
                             html.Div("03 / KEYWORD PRESSURE", className="section-eyebrow"),
                             html.P(
-                                "Weighted frequency of hedging, uncertainty, and "
-                                "sentiment-bearing terms across the active cohort's filings.",
-                                style={
-                                    "fontFamily": "Inter", "fontSize": "13px",
-                                    "color": TEXT_SECONDARY, "margin": "4px 0 16px 0",
-                                }
+                                "Weighted frequency of hedging (gray), uncertainty (red), and positive-signal (green) "
+                                "terms across the active cohort's prepared remarks. Larger = more frequent. "
+                                "Terms are drawn from the Loughran-McDonald financial sentiment lexicon.",
+                                style={"fontFamily": "Inter", "fontSize": "13px",
+                                       "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
                             ),
                             html.Div([
                                 html.Div([
-                                    html.Span("■", style={
-                                        "color": GREEN, "fontSize": "8px", "marginRight": "6px",
-                                    }),
-                                    html.Span("Positive signal", style={
-                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                        "color": GREEN, "marginRight": "20px",
-                                    }),
-                                    html.Span("■", style={
-                                        "color": RED, "fontSize": "8px", "marginRight": "6px",
-                                    }),
-                                    html.Span("Uncertainty", style={
-                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                        "color": RED, "marginRight": "20px",
-                                    }),
-                                    html.Span("■", style={
-                                        "color": NEUTRAL, "fontSize": "8px", "marginRight": "6px",
-                                    }),
-                                    html.Span("Hedging", style={
-                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                        "color": NEUTRAL,
-                                    }),
-                                ], style={
-                                    "padding": "10px 20px",
-                                    "borderBottom": f"1px solid {BORDER}",
-                                }),
+                                    html.Span("■", style={"color": GREEN, "fontSize": "8px", "marginRight": "6px"}),
+                                    html.Span("Positive signal", style={"fontFamily": "JetBrains Mono",
+                                              "fontSize": "10px", "color": GREEN, "marginRight": "20px"}),
+                                    html.Span("■", style={"color": RED, "fontSize": "8px", "marginRight": "6px"}),
+                                    html.Span("Uncertainty", style={"fontFamily": "JetBrains Mono",
+                                              "fontSize": "10px", "color": RED, "marginRight": "20px"}),
+                                    html.Span("■", style={"color": NEUTRAL, "fontSize": "8px", "marginRight": "6px"}),
+                                    html.Span("Hedging", style={"fontFamily": "JetBrains Mono",
+                                              "fontSize": "10px", "color": NEUTRAL}),
+                                ], style={"padding": "10px 20px", "borderBottom": f"1px solid {BORDER}"}),
                                 html.Div(id="keyword-pills"),
                             ], style={
-                                "background": BG_CARD,
-                                "border": f"1px solid {BORDER}",
-                                "borderRadius": "8px",
-                                "overflow": "hidden",
-                                "marginBottom": "28px",
+                                "background": BG_CARD, "border": f"1px solid {BORDER}",
+                                "borderRadius": "8px", "overflow": "hidden", "marginBottom": "28px",
                             }),
                         ]),
 
@@ -1007,102 +927,61 @@ app.layout = html.Div([
                         html.Div([
                             html.Div("04 / POST-PRINT DRIFT", className="section-eyebrow"),
                             html.P(
-                                "Average cumulative return at 30, 60, and 90 days following "
-                                "each filing, by selected company.",
-                                style={
-                                    "fontFamily": "Inter", "fontSize": "13px",
-                                    "color": TEXT_SECONDARY, "margin": "4px 0 16px 0",
-                                }
+                                "Average cumulative return at 30, 60, and 90 days following each filing. "
+                                "Select a company in the pick-list to drill down. "
+                                "Green bars = positive avg return. Red = negative.",
+                                style={"fontFamily": "Inter", "fontSize": "13px",
+                                       "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
                             ),
                             html.Div([
-
-                                # Main drift chart
                                 html.Div([
                                     html.Div([
-                                        html.Span(
-                                            id="drift-chart-header",
-                                            style={
-                                                "fontFamily": "JetBrains Mono",
-                                                "fontSize": "11px",
-                                                "fontWeight": "600",
-                                                "color": TEXT_PRIMARY,
-                                                "letterSpacing": "0.1em",
-                                            },
-                                        ),
-                                    ], style={
-                                        "padding": "12px 16px",
-                                        "borderBottom": f"1px solid {BORDER}",
-                                    }),
-                                    dcc.Graph(
-                                        id="drift-chart",
-                                        config={"displayModeBar": False},
-                                        style={"height": "300px"},
-                                        figure=go.Figure(layout=dict(
-                                            plot_bgcolor=BG_OBSIDIAN,
-                                            paper_bgcolor="rgba(0,0,0,0)",
-                                            margin=dict(l=48, r=24, t=24, b=40),
-                                        )),
-                                    ),
+                                        html.Span(id="drift-chart-header", style={
+                                            "fontFamily": "JetBrains Mono", "fontSize": "11px",
+                                            "fontWeight": "600", "color": TEXT_PRIMARY,
+                                            "letterSpacing": "0.1em",
+                                        }),
+                                    ], style={"padding": "12px 16px", "borderBottom": f"1px solid {BORDER}"}),
+                                    dcc.Graph(id="drift-chart", config={"displayModeBar": False},
+                                              style={"height": "300px"},
+                                              figure=go.Figure(layout=dict(
+                                                  plot_bgcolor=BG_OBSIDIAN,
+                                                  paper_bgcolor="rgba(0,0,0,0)",
+                                                  margin=dict(l=48, r=24, t=24, b=40),
+                                              ))),
                                 ], style={
-                                    "flex": "1",
-                                    "background": BG_CARD,
-                                    "border": f"1px solid {BORDER}",
-                                    "borderRadius": "8px",
-                                    "overflow": "hidden",
+                                    "flex": "1", "background": BG_CARD, "border": f"1px solid {BORDER}",
+                                    "borderRadius": "8px", "overflow": "hidden",
                                 }),
-
-                                # Cohort pick list sidebar
                                 html.Div([
                                     html.Div([
                                         html.Span("COHORT // PICK", style={
-                                            "fontFamily": "JetBrains Mono",
-                                            "fontSize": "10px",
-                                            "fontWeight": "600",
-                                            "color": TEXT_SECONDARY,
-                                            "letterSpacing": "0.14em",
-                                            "textTransform": "uppercase",
+                                            "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                                            "fontWeight": "600", "color": TEXT_SECONDARY,
+                                            "letterSpacing": "0.14em", "textTransform": "uppercase",
                                         }),
-                                    ], style={
-                                        "padding": "12px 14px",
-                                        "borderBottom": f"1px solid {BORDER}",
-                                    }),
-                                    html.Div(
-                                        id="drift-picklist-body",
-                                        style={
-                                            "overflowY": "auto",
-                                            "maxHeight": "280px",
-                                        },
-                                    ),
+                                    ], style={"padding": "12px 14px", "borderBottom": f"1px solid {BORDER}"}),
+                                    html.Div(id="drift-picklist-body",
+                                             style={"overflowY": "auto", "maxHeight": "280px"}),
                                 ], style={
-                                    "width": "200px",
-                                    "flexShrink": "0",
-                                    "background": BG_CARD,
-                                    "border": f"1px solid {BORDER}",
-                                    "borderRadius": "8px",
+                                    "width": "200px", "flexShrink": "0", "background": BG_CARD,
+                                    "border": f"1px solid {BORDER}", "borderRadius": "8px",
                                     "overflow": "hidden",
                                 }),
-
-                            ], style={
-                                "display": "flex",
-                                "gap": "12px",
-                                "marginBottom": "28px",
-                            }),
+                            ], style={"display": "flex", "gap": "12px", "marginBottom": "28px"}),
                         ]),
 
                         # ── 05 / Distribution ────────────────────────────
                         html.Div([
                             html.Div("05 / DISTRIBUTION", className="section-eyebrow"),
                             html.P(
-                                "Each dot = one filing. X is sentiment polarity, "
-                                "Y is 30-day return, size = word count.",
-                                style={
-                                    "fontFamily": "Inter", "fontSize": "13px",
-                                    "color": TEXT_SECONDARY, "margin": "4px 0 16px 0",
-                                }
+                                "Each dot = one filing. X axis = FinBERT sentiment polarity (positive − negative). "
+                                "Y axis = 30-day return. Dot size = filing word count. "
+                                "Quadrant lines at x=0 and y=0.",
+                                style={"fontFamily": "Inter", "fontSize": "13px",
+                                       "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
                             ),
                             html.Div([
-
-                                # Scatter panel
                                 html.Div([
                                     html.Div([
                                         html.Span("SCATTER // sentiment × return", style={
@@ -1111,25 +990,18 @@ app.layout = html.Div([
                                             "letterSpacing": "0.12em", "textTransform": "uppercase",
                                         }),
                                         html.Span(RESEARCH_WINDOW, style={
-                                            "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                            "color": GREEN,
+                                            "fontFamily": "JetBrains Mono", "fontSize": "10px", "color": GREEN,
                                             "border": "1px solid rgba(46,204,113,0.3)",
                                             "borderRadius": "3px", "padding": "2px 8px",
                                         }),
-                                    ], style={
-                                        "display": "flex", "justifyContent": "space-between",
-                                        "alignItems": "center", "padding": "10px 14px",
-                                        "borderBottom": f"1px solid {BORDER}",
-                                    }),
+                                    ], style={"display": "flex", "justifyContent": "space-between",
+                                              "alignItems": "center", "padding": "10px 14px",
+                                              "borderBottom": f"1px solid {BORDER}"}),
                                     dcc.Graph(id="dist-scatter", config={"displayModeBar": False},
                                               style={"height": "340px"}),
-                                ], style={
-                                    "flex": "1", "background": BG_CARD,
-                                    "border": f"1px solid {BORDER}", "borderRadius": "8px",
-                                    "overflow": "hidden",
-                                }),
-
-                                # Histogram panel
+                                ], style={"flex": "1", "background": BG_CARD,
+                                          "border": f"1px solid {BORDER}", "borderRadius": "8px",
+                                          "overflow": "hidden"}),
                                 html.Div([
                                     html.Div([
                                         html.Span("HISTOGRAM // tone polarity", style={
@@ -1138,94 +1010,86 @@ app.layout = html.Div([
                                             "letterSpacing": "0.12em", "textTransform": "uppercase",
                                         }),
                                         html.Span(RESEARCH_WINDOW, style={
-                                            "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                            "color": GREEN,
+                                            "fontFamily": "JetBrains Mono", "fontSize": "10px", "color": GREEN,
                                             "border": "1px solid rgba(46,204,113,0.3)",
                                             "borderRadius": "3px", "padding": "2px 8px",
                                         }),
-                                    ], style={
-                                        "display": "flex", "justifyContent": "space-between",
-                                        "alignItems": "center", "padding": "10px 14px",
-                                        "borderBottom": f"1px solid {BORDER}",
-                                    }),
+                                    ], style={"display": "flex", "justifyContent": "space-between",
+                                              "alignItems": "center", "padding": "10px 14px",
+                                              "borderBottom": f"1px solid {BORDER}"}),
                                     dcc.Graph(id="polarity-hist", config={"displayModeBar": False},
                                               style={"height": "340px"}),
-                                ], style={
-                                    "flex": "1", "background": BG_CARD,
-                                    "border": f"1px solid {BORDER}", "borderRadius": "8px",
-                                    "overflow": "hidden",
-                                }),
-
+                                ], style={"flex": "1", "background": BG_CARD,
+                                          "border": f"1px solid {BORDER}", "borderRadius": "8px",
+                                          "overflow": "hidden"}),
                             ], style={"display": "flex", "gap": "12px", "marginBottom": "28px"}),
                         ]),
 
-                        # Feature selector (what to measure)
+                        # ── 06 / Measure ─────────────────────────────────
                         html.Div([
                             html.Div("06 / MEASURE", className="section-eyebrow"),
+                            html.P(
+                                "Select a linguistic feature to analyze against forward returns. "
+                                "The description below explains what each metric measures and how it's computed.",
+                                style={"fontFamily": "Inter", "fontSize": "13px",
+                                       "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
+                            ),
                             html.Div([
                                 html.Label("Linguistic Feature", style={
-                                    "fontFamily": "Inter",
-                                    "fontSize": "11px",
-                                    "fontWeight": "600",
-                                    "color": TEXT_SECONDARY,
-                                    "textTransform": "uppercase",
-                                    "letterSpacing": "0.06em",
-                                    "marginBottom": "8px",
-                                    "display": "block",
+                                    "fontFamily": "Inter", "fontSize": "11px", "fontWeight": "600",
+                                    "color": TEXT_SECONDARY, "textTransform": "uppercase",
+                                    "letterSpacing": "0.06em", "marginBottom": "8px", "display": "block",
                                 }),
                                 dcc.Dropdown(
                                     id="feature-select",
-                                    options=[{"label": v, "value": k}
-                                             for k, v in FEATURES.items()],
+                                    options=[{"label": v, "value": k} for k, v in FEATURES.items()],
                                     value="specificity_score",
                                     clearable=False,
                                     style={
-                                        "fontSize": "12px",
-                                        "background": BG_CARD,
-                                        "color": TEXT_PRIMARY,
-                                        "border": f"1px solid {BORDER}",
-                                        "fontFamily": "JetBrains Mono",
+                                        "fontSize": "12px", "background": BG_CARD, "color": TEXT_PRIMARY,
+                                        "border": f"1px solid {BORDER}", "fontFamily": "JetBrains Mono",
                                         "maxWidth": "320px",
                                     },
                                 ),
+                                # Feature description — updates on selection
+                                html.P(id="feature-description", style={
+                                    "fontFamily": "Inter", "fontSize": "12px", "color": TEXT_SECONDARY,
+                                    "lineHeight": "1.65", "margin": "12px 0 0 0",
+                                    "maxWidth": "600px",
+                                }),
                             ]),
                         ], style={"marginBottom": "24px"}),
 
                         # Dynamic metric cards
                         html.Div(id="stats-bar", style={
-                            "display": "flex",
-                            "gap": "12px",
-                            "marginBottom": "28px",
-                            "flexWrap": "wrap",
+                            "display": "flex", "gap": "12px",
+                            "marginBottom": "28px", "flexWrap": "wrap",
                         }),
 
-                        html.Hr(style={
-                            "border": "none",
-                            "borderTop": "1px solid rgba(46,204,113,0.1)",
-                            "margin": "0 0 20px 0",
-                        }),
+                        html.Hr(style={"border": "none",
+                                       "borderTop": "1px solid rgba(46,204,113,0.1)",
+                                       "margin": "0 0 20px 0"}),
 
                         html.Div("07 / RESULTS", className="section-eyebrow"),
+                        html.P(
+                            "Left: scatter of chosen feature vs return, one dot per filing. "
+                            "Dashed line = OLS trend. Right: feature value over time per company.",
+                            style={"fontFamily": "Inter", "fontSize": "13px",
+                                   "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
+                        ),
 
-                        # Charts
                         html.Div([
                             html.Div([
                                 dcc.Graph(id="scatter-plot", style={"height": "380px"}),
                             ], style={
-                                "flex": "1",
-                                "background": BG_CARD,
-                                "border": f"1px solid {BORDER}",
-                                "borderRadius": "8px",
-                                "padding": "8px",
+                                "flex": "1", "background": BG_CARD,
+                                "border": f"1px solid {BORDER}", "borderRadius": "8px", "padding": "8px",
                             }),
                             html.Div([
                                 dcc.Graph(id="time-series", style={"height": "380px"}),
                             ], style={
-                                "flex": "1",
-                                "background": BG_CARD,
-                                "border": f"1px solid {BORDER}",
-                                "borderRadius": "8px",
-                                "padding": "8px",
+                                "flex": "1", "background": BG_CARD,
+                                "border": f"1px solid {BORDER}", "borderRadius": "8px", "padding": "8px",
                             }),
                         ], style={"display": "flex", "gap": "16px", "marginBottom": "40px"}),
 
@@ -1242,15 +1106,19 @@ app.layout = html.Div([
 
                         html.Div("04 / FINDINGS", className="section-eyebrow",
                                  style={"marginTop": "28px"}),
+                        html.P(
+                            "All Spearman correlations with p < 0.05. Each row is a statistically significant "
+                            "relationship between a linguistic feature and forward stock returns. "
+                            "The Interpretation column translates the direction into plain English.",
+                            style={"fontFamily": "Inter", "fontSize": "13px",
+                                   "color": TEXT_SECONDARY, "margin": "4px 0 16px 0"}
+                        ),
 
                         html.Div([
-                            build_findings_table(FINDINGS),
+                            html.Div(id="findings-content"),
                         ], style={
-                            "background": BG_CARD,
-                            "border": f"1px solid {BORDER}",
-                            "borderRadius": "8px",
-                            "padding": "16px 20px",
-                            "marginBottom": "40px",
+                            "background": BG_CARD, "border": f"1px solid {BORDER}",
+                            "borderRadius": "8px", "padding": "16px 20px", "marginBottom": "40px",
                         }),
 
                     ], className="tab-fade-in")],
@@ -1260,23 +1128,175 @@ app.layout = html.Div([
             style={"borderBottom": f"1px solid {BORDER}"},
             colors={"border": BORDER, "primary": GREEN, "background": BG_CARD},
         ),
-    ], style={
-        "maxWidth": "1200px",
-        "margin": "0 auto",
-        "padding": "0 24px 40px 24px",
-    }),
+    ], style={"maxWidth": "1200px", "margin": "0 auto", "padding": "0 24px 40px 24px"}),
 
 ], style={
-    "background": BG_OBSIDIAN,
-    "minHeight": "100vh",
-    "color": TEXT_PRIMARY,
-    "fontFamily": "Inter, sans-serif",
+    "background": BG_OBSIDIAN, "minHeight": "100vh",
+    "color": TEXT_PRIMARY, "fontFamily": "Inter, sans-serif",
 })
 
 
 # ---------------------------------------------------------------------------
 # Callbacks
 # ---------------------------------------------------------------------------
+
+@app.callback(
+    Output("data-ts", "data"),
+    Input("refresh-interval", "n_intervals"),
+)
+def refresh_cache(n):
+    _invalidate_cache()
+    return int(time.time())
+
+
+@app.callback(
+    Output("last-updated-text", "children"),
+    Input("data-ts", "data"),
+)
+def update_last_updated(ts):
+    return get_last_updated()
+
+
+@app.callback(
+    Output("feature-description", "children"),
+    Input("feature-select", "value"),
+)
+def update_feature_description(feature):
+    return FEATURE_DESCRIPTIONS.get(feature or "specificity_score", "")
+
+
+@app.callback(
+    Output("overview-content", "children"),
+    Input("data-ts", "data"),
+)
+def update_overview(ts):
+    data = get_df()
+    findings = compute_findings(data)
+
+    # Find strongest signal
+    best = max(findings, key=lambda f: abs(f["r"])) if findings else None
+
+    # Headline stats for the best signal (or fallback to specificity vs 30d)
+    feature_col  = "specificity_score"
+    return_col   = "return_30d_pct"
+    feature_name = "Specificity Score"
+    if best:
+        # Find the raw feature column from the label
+        reverse_features = {v: k for k, v in FEATURES.items()}
+        feature_col  = reverse_features.get(best["feature"], "specificity_score")
+        return_col   = {"30D": "return_30d_pct", "60D": "return_60d_pct",
+                        "90D": "return_90d_pct"}.get(best["horizon"], "return_30d_pct")
+        feature_name = best["feature"]
+
+    clean = data[[feature_col, return_col]].dropna()
+    corr, pvalue = stats.spearmanr(clean[feature_col], clean[return_col]) if len(clean) > 3 else (0, 1)
+    median = clean[feature_col].median() if len(clean) > 0 else 0
+    correct = (
+        ((clean[feature_col] > median) & (clean[return_col] > 0)) |
+        ((clean[feature_col] <= median) & (clean[return_col] <= 0))
+    ).sum()
+    win_rate = (correct / len(clean) * 100) if len(clean) > 0 else 0
+    p_color  = GREEN if pvalue < 0.05 else RED
+    direction = "positively" if corr > 0 else "negatively"
+    horizon_label = return_col.replace("return_", "").replace("_pct", "").replace("d", "D")
+
+    summary = (
+        f"Strongest signal: {feature_name} is {direction} correlated with "
+        f"{horizon_label} returns (Spearman r = {corr:.3f}, p = {pvalue:.4f}, n = {len(clean)})."
+    )
+
+    n_obs     = len(data)
+    n_cos     = data["ticker"].nunique()
+    n_sectors = data["sector"].nunique()
+    date_min  = data["filed_at"].min().strftime("%b %Y")
+    date_max  = data["filed_at"].max().strftime("%b %Y")
+
+    return html.Div([
+        # Data coverage row
+        html.Div([
+            html.Div([
+                html.Div(str(n_obs), style={
+                    "fontFamily": "JetBrains Mono", "fontSize": "32px",
+                    "color": GREEN, "fontWeight": "400",
+                }),
+                html.Div("observations", style={
+                    "fontFamily": "Inter", "fontSize": "11px", "color": NEUTRAL,
+                    "textTransform": "uppercase", "letterSpacing": "0.06em",
+                }),
+            ], style={"textAlign": "center", "flex": "1"}),
+            html.Div(style={"width": "1px", "background": BORDER, "alignSelf": "stretch"}),
+            html.Div([
+                html.Div(str(n_cos), style={
+                    "fontFamily": "JetBrains Mono", "fontSize": "32px",
+                    "color": GREEN, "fontWeight": "400",
+                }),
+                html.Div("companies", style={
+                    "fontFamily": "Inter", "fontSize": "11px", "color": NEUTRAL,
+                    "textTransform": "uppercase", "letterSpacing": "0.06em",
+                }),
+            ], style={"textAlign": "center", "flex": "1"}),
+            html.Div(style={"width": "1px", "background": BORDER, "alignSelf": "stretch"}),
+            html.Div([
+                html.Div(str(n_sectors), style={
+                    "fontFamily": "JetBrains Mono", "fontSize": "32px",
+                    "color": GREEN, "fontWeight": "400",
+                }),
+                html.Div("sectors", style={
+                    "fontFamily": "Inter", "fontSize": "11px", "color": NEUTRAL,
+                    "textTransform": "uppercase", "letterSpacing": "0.06em",
+                }),
+            ], style={"textAlign": "center", "flex": "1"}),
+            html.Div(style={"width": "1px", "background": BORDER, "alignSelf": "stretch"}),
+            html.Div([
+                html.Div(f"{date_min} – {date_max}", style={
+                    "fontFamily": "JetBrains Mono", "fontSize": "14px",
+                    "color": GREEN, "fontWeight": "400",
+                }),
+                html.Div("research window", style={
+                    "fontFamily": "Inter", "fontSize": "11px", "color": NEUTRAL,
+                    "textTransform": "uppercase", "letterSpacing": "0.06em",
+                }),
+            ], style={"textAlign": "center", "flex": "2"}),
+        ], style={
+            "display": "flex", "alignItems": "center", "gap": "0",
+            "background": BG_CARD, "border": f"1px solid {BORDER}",
+            "borderRadius": "8px", "padding": "24px 32px",
+            "marginBottom": "24px",
+        }),
+
+        # Top signal summary
+        html.Div(summary, style={
+            "fontFamily": "Inter", "fontSize": "15px", "color": TEXT_PRIMARY,
+            "lineHeight": "1.7", "background": BG_CARD, "border": f"1px solid {BORDER}",
+            "borderLeft": f"3px solid {GREEN}", "borderRadius": "6px",
+            "padding": "16px 20px", "marginBottom": "24px",
+        }),
+
+        # Metric cards for top signal
+        html.Div([
+            build_headline_metric_card("Spearman r", f"{corr:.4f}"),
+            build_headline_metric_card("P-Value", f"{pvalue:.4f}", p_color),
+            build_headline_metric_card("Win Rate", f"{win_rate:.1f}%"),
+            build_headline_metric_card("N", str(len(clean))),
+        ], style={"display": "flex", "gap": "12px", "flexWrap": "wrap", "marginBottom": "12px"}),
+
+        html.Div(
+            f"{feature_name} vs {horizon_label} return  ·  all companies  ·  p < 0.05 threshold",
+            style={
+                "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                "color": NEUTRAL, "letterSpacing": "0.06em", "marginTop": "8px",
+            }
+        ),
+    ])
+
+
+@app.callback(
+    Output("findings-content", "children"),
+    Input("data-ts", "data"),
+)
+def update_findings_tab(ts):
+    return build_findings_table(compute_findings(get_df()))
+
 
 @app.callback(
     Output("cohort-sort", "data"),
@@ -1289,10 +1309,7 @@ def update_sort(_, current):
     if not triggered:
         return current
     col = triggered["index"]
-    if current["col"] == col:
-        new_dir = "asc" if current["dir"] == "desc" else "desc"
-    else:
-        new_dir = "desc"
+    new_dir = "asc" if current["col"] == col and current["dir"] == "desc" else "desc"
     return {"col": col, "dir": new_dir}
 
 
@@ -1305,8 +1322,6 @@ def update_sort(_, current):
     prevent_initial_call=True,
 )
 def update_selected_ticker(row_clicks, pick_clicks, clear_clicks, current):
-    # Guard: Dash fires when dynamic components are added to the DOM (all n_clicks=0).
-    # Only act when at least one trigger has value > 0 (a real user click).
     if not ctx.triggered:
         return no_update
     if all((t["value"] or 0) == 0 for t in ctx.triggered):
@@ -1321,100 +1336,91 @@ def update_selected_ticker(row_clicks, pick_clicks, clear_clicks, current):
 
 
 @app.callback(
-    Output("cohort-table-body", "children"),
-    Output("cohort-universe-header", "children"),
+    Output("cohort-table-body",       "children"),
+    Output("cohort-universe-header",  "children"),
     Input({"type": "company-filter", "index": ALL}, "value"),
     Input("mktcap-filter",    "value"),
     Input("sentiment-filter", "value"),
     Input("cohort-sort",      "data"),
     Input("selected-ticker",  "data"),
+    Input("data-ts",          "data"),
 )
-def update_cohort_table(company_selections, mktcap_tiers, sentiment, sort, selected_ticker):
+def update_cohort_table(company_selections, mktcap_tiers, sentiment, sort, selected_ticker, _ts):
+    data = get_df()
     selected_tickers = [t for g in (company_selections or []) if g for t in g]
-    mask = pd.Series(True, index=df.index)
+    mask = pd.Series(True, index=data.index)
     if selected_tickers:
-        mask &= df["ticker"].isin(selected_tickers)
+        mask &= data["ticker"].isin(selected_tickers)
     if mktcap_tiers:
-        mask &= df["market_cap_tier"].isin(mktcap_tiers) | (df["market_cap_tier"] == "Unknown")
+        mask &= data["market_cap_tier"].isin(mktcap_tiers) | (data["market_cap_tier"] == "Unknown")
     if sentiment and sentiment != "ALL":
-        mask &= df["sentiment_band"] == sentiment
-    filtered = df[mask]
+        mask &= data["sentiment_band"] == sentiment
+    filtered = data[mask]
 
     tbl = build_cohort_df(filtered)
     sort_col = sort.get("col", "drift_30d") if sort else "drift_30d"
     sort_dir = sort.get("dir", "desc") if sort else "desc"
     rows = build_cohort_rows(tbl, sort_col, sort_dir, selected_ticker)
-    header = f"UNIVERSE // {len(tbl)} SYMBOLS"
-    return rows, header
+    return rows, f"UNIVERSE // {len(tbl)} SYMBOLS"
 
 
 @app.callback(
-    Output("drift-chart",        "figure"),
-    Output("drift-chart-header", "children"),
-    Output("drift-picklist-body","children"),
+    Output("drift-chart",         "figure"),
+    Output("drift-chart-header",  "children"),
+    Output("drift-picklist-body", "children"),
     Input({"type": "company-filter", "index": ALL}, "value"),
     Input("mktcap-filter",    "value"),
     Input("sentiment-filter", "value"),
     Input("selected-ticker",  "data"),
+    Input("data-ts",          "data"),
 )
-def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_ticker):
-    # Build cohort mask (no ticker drill-down here — picklist shows the full cohort)
+def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_ticker, _ts):
+    data = get_df()
     selected_tickers = [t for g in (company_selections or []) if g for t in g]
-    mask = pd.Series(True, index=df.index)
+    mask = pd.Series(True, index=data.index)
     if selected_tickers:
-        mask &= df["ticker"].isin(selected_tickers)
+        mask &= data["ticker"].isin(selected_tickers)
     if mktcap_tiers:
-        mask &= df["market_cap_tier"].isin(mktcap_tiers) | (df["market_cap_tier"] == "Unknown")
+        mask &= data["market_cap_tier"].isin(mktcap_tiers) | (data["market_cap_tier"] == "Unknown")
     if sentiment and sentiment != "ALL":
-        mask &= df["sentiment_band"] == sentiment
-    cohort = df[mask]
+        mask &= data["sentiment_band"] == sentiment
+    cohort = data[mask]
 
-    # Pick list rows (all cohort tickers, not drill-down)
     latest = cohort.sort_values("filed_at").groupby("ticker").last().reset_index()
     pick_rows = []
     for _, row in latest.sort_values("ticker").iterrows():
         ticker    = row["ticker"]
-        fp        = row.get("finbert_positive", 0) or 0
-        fn        = row.get("finbert_negative", 0) or 0
-        sent      = fp - fn
+        sent      = (row.get("finbert_positive") or 0) - (row.get("finbert_negative") or 0)
         drift_raw = row.get("return_30d_pct")
         drift     = float(drift_raw) if pd.notna(drift_raw) else None
         is_sel    = ticker == selected_ticker
         sent_col  = GREEN if sent >= 0 else RED
         drift_col = GREEN if (drift or 0) >= 0 else RED
         drift_str = f"{drift:+.1f}%" if drift is not None else "—"
-        pick_rows.append(html.Div(
-            [
-                html.Span(ticker, style={
-                    "fontFamily": "Inter", "fontWeight": "700",
-                    "fontSize": "11px", "color": TEXT_PRIMARY,
-                    "width": "44px", "display": "inline-block",
-                }),
-                html.Span(f"{sent:+.2f}", style={
-                    "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                    "color": sent_col, "width": "50px", "display": "inline-block",
-                }),
-                html.Span(drift_str, style={
-                    "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                    "color": drift_col,
-                }),
-            ],
-            id={"type": "pick-row", "index": ticker},
-            n_clicks=0,
-            style={
-                "padding": "8px 14px",
-                "borderBottom": f"1px solid {BORDER}",
-                "cursor": "pointer",
-                "background": "rgba(46,204,113,0.06)" if is_sel else "transparent",
-                "transition": "background 120ms ease",
-                "display": "flex",
-                "alignItems": "center",
-                "gap": "4px",
-            },
-            className="pick-row",
+        pick_rows.append(html.Div([
+            html.Span(ticker, style={
+                "fontFamily": "Inter", "fontWeight": "700", "fontSize": "11px",
+                "color": TEXT_PRIMARY, "width": "44px", "display": "inline-block",
+            }),
+            html.Span(f"{sent:+.2f}", style={
+                "fontFamily": "JetBrains Mono", "fontSize": "10px",
+                "color": sent_col, "width": "50px", "display": "inline-block",
+            }),
+            html.Span(drift_str, style={"fontFamily": "JetBrains Mono",
+                                        "fontSize": "10px", "color": drift_col}),
+        ],
+        id={"type": "pick-row", "index": ticker},
+        n_clicks=0,
+        style={
+            "padding": "8px 14px", "borderBottom": f"1px solid {BORDER}",
+            "cursor": "pointer",
+            "background": "rgba(46,204,113,0.06)" if is_sel else "transparent",
+            "transition": "background 120ms ease",
+            "display": "flex", "alignItems": "center", "gap": "4px",
+        },
+        className="pick-row",
         ))
 
-    # Drift figure — apply ticker drill-down if set
     if selected_ticker and selected_ticker in cohort["ticker"].values:
         subset   = cohort[cohort["ticker"] == selected_ticker]
         hdr_name = selected_ticker
@@ -1433,37 +1439,23 @@ def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_t
     base_layout = dict(
         **PLOT_LAYOUT,
         margin=dict(l=56, r=24, t=16, b=48),
-        xaxis=dict(
-            **AXIS_DEFAULTS,
-            title=None,
-            categoryorder="array",
-            categoryarray=["30D", "60D", "90D"],
-        ),
-        yaxis=dict(
-            **AXIS_DEFAULTS,
-            title="Avg Return (%)",
-            tickformat="+.1f",
-            ticksuffix="%",
-            zeroline=True,
-        ),
+        xaxis=dict(**AXIS_DEFAULTS, title=None,
+                   categoryorder="array", categoryarray=["30D", "60D", "90D"]),
+        yaxis=dict(**AXIS_DEFAULTS, title="Avg Return (%)",
+                   tickformat="+.1f", ticksuffix="%", zeroline=True),
         bargap=0.35,
     )
 
     fig = go.Figure()
-
     if avg_30 is None:
-        fig.update_layout(
-            **base_layout,
-            annotations=[dict(
-                text="No return data available for this cohort",
-                xref="paper", yref="paper", x=0.5, y=0.5,
-                xanchor="center", yanchor="middle", showarrow=False,
-                font=dict(family="Inter", size=12, color=NEUTRAL),
-            )],
-        )
+        fig.update_layout(**base_layout, annotations=[dict(
+            text="No return data available for this cohort",
+            xref="paper", yref="paper", x=0.5, y=0.5,
+            xanchor="center", yanchor="middle", showarrow=False,
+            font=dict(family="Inter", size=12, color=NEUTRAL),
+        )])
         return fig, f"DRIFT.{hdr_name}", pick_rows
 
-    # Build bars — only for horizons that have actual data
     all_horizons = [("30D", avg_30), ("60D", avg_60), ("90D", avg_90)]
     available    = [(lbl, v) for lbl, v in all_horizons if v is not None]
     missing      = [lbl for lbl, v in all_horizons if v is None]
@@ -1473,11 +1465,8 @@ def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_t
     colors   = [GREEN if v >= 0 else RED for v in y_values]
 
     fig.add_trace(go.Bar(
-        x=x_labels,
-        y=y_values,
-        marker_color=colors,
-        marker_opacity=0.85,
-        marker_line=dict(width=0),
+        x=x_labels, y=y_values, marker_color=colors,
+        marker_opacity=0.85, marker_line=dict(width=0),
         text=[f"{v:+.2f}%" for v in y_values],
         textposition="outside",
         textfont=dict(family="JetBrains Mono", size=11, color=TEXT_PRIMARY),
@@ -1485,20 +1474,14 @@ def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_t
     ))
 
     n = subset["filed_at"].nunique()
-    annotations = [dict(
-        text=f"n = {n} filings",
-        xref="paper", yref="paper",
-        x=1, y=1.08, xanchor="right", yanchor="top",
-        showarrow=False,
-        font=dict(family="JetBrains Mono", size=10, color=NEUTRAL),
-    )]
+    annotations = [dict(text=f"n = {n} filings", xref="paper", yref="paper",
+                        x=1, y=1.08, xanchor="right", yanchor="top", showarrow=False,
+                        font=dict(family="JetBrains Mono", size=10, color=NEUTRAL))]
     if missing:
         annotations.append(dict(
             text=f"{', '.join(missing)} unavailable — run price pipeline",
-            xref="paper", yref="paper",
-            x=0, y=1.08, xanchor="left", yanchor="top",
-            showarrow=False,
-            font=dict(family="JetBrains Mono", size=9, color=NEUTRAL),
+            xref="paper", yref="paper", x=0, y=1.08, xanchor="left", yanchor="top",
+            showarrow=False, font=dict(family="JetBrains Mono", size=9, color=NEUTRAL),
         ))
 
     fig.update_layout(**base_layout, annotations=annotations)
@@ -1512,102 +1495,79 @@ def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_t
     Input("mktcap-filter",    "value"),
     Input("sentiment-filter", "value"),
     Input("selected-ticker",  "data"),
+    Input("data-ts",          "data"),
 )
-def update_distribution(company_selections, mktcap_tiers, sentiment, selected_ticker):
+def update_distribution(company_selections, mktcap_tiers, sentiment, selected_ticker, _ts):
+    data = get_df()
     selected_tickers = [t for g in (company_selections or []) if g for t in g]
-    mask = pd.Series(True, index=df.index)
+    mask = pd.Series(True, index=data.index)
     if selected_tickers:
-        mask &= df["ticker"].isin(selected_tickers)
+        mask &= data["ticker"].isin(selected_tickers)
     if mktcap_tiers:
-        mask &= df["market_cap_tier"].isin(mktcap_tiers) | (df["market_cap_tier"] == "Unknown")
+        mask &= data["market_cap_tier"].isin(mktcap_tiers) | (data["market_cap_tier"] == "Unknown")
     if sentiment and sentiment != "ALL":
-        mask &= df["sentiment_band"] == sentiment
-    if selected_ticker and selected_ticker in df.loc[mask, "ticker"].values:
-        mask &= df["ticker"] == selected_ticker
-    filtered = df[mask].dropna(subset=["polarity", "return_30d_pct"])
+        mask &= data["sentiment_band"] == sentiment
+    if selected_ticker and selected_ticker in data.loc[mask, "ticker"].values:
+        mask &= data["ticker"] == selected_ticker
+    filtered = data[mask].dropna(subset=["polarity", "return_30d_pct"])
 
-    empty_layout = dict(
-        **PLOT_LAYOUT,
-        margin=dict(l=48, r=16, t=16, b=48),
-        xaxis=dict(**AXIS_DEFAULTS),
-        yaxis=dict(**AXIS_DEFAULTS),
-    )
-
+    empty_layout = dict(**PLOT_LAYOUT, margin=dict(l=48, r=16, t=16, b=48),
+                        xaxis=dict(**AXIS_DEFAULTS), yaxis=dict(**AXIS_DEFAULTS))
     if filtered.empty:
         return go.Figure(layout=empty_layout), go.Figure(layout=empty_layout)
 
-    # ── Scatter ──────────────────────────────────────────────────────────────
     wc       = filtered["word_count"].fillna(filtered["word_count"].median())
-    wc_min, wc_max = wc.min(), wc.max()
-    wc_range = (wc_max - wc_min) if wc_max > wc_min else 1
-    sizes    = 5 + ((wc - wc_min) / wc_range * 18)
+    wc_range = (wc.max() - wc.min()) if wc.max() > wc.min() else 1
+    sizes    = 5 + ((wc - wc.min()) / wc_range * 18)
     colors   = [GREEN if p > 0 else RED for p in filtered["polarity"]]
 
     scatter = go.Figure()
-    # Quadrant lines
     scatter.add_vline(x=0, line=dict(color=NEUTRAL, width=1, dash="dash"))
     scatter.add_hline(y=0, line=dict(color=NEUTRAL, width=1, dash="dash"))
     scatter.add_trace(go.Scatter(
-        x=filtered["polarity"],
-        y=filtered["return_30d_pct"],
+        x=filtered["polarity"], y=filtered["return_30d_pct"],
         mode="markers",
-        marker=dict(
-            color=colors, size=sizes,
-            opacity=0.75,
-            line=dict(width=0.5, color="rgba(255,255,255,0.15)"),
-        ),
+        marker=dict(color=colors, size=sizes, opacity=0.75,
+                    line=dict(width=0.5, color="rgba(255,255,255,0.15)")),
         customdata=filtered[["ticker", "word_count"]].values,
         hovertemplate=(
             "<b>%{customdata[0]}</b><br>"
-            "Polarity: %{x:.3f}<br>"
-            "30D Return: %{y:+.1f}%<br>"
+            "Polarity: %{x:.3f}<br>30D Return: %{y:+.1f}%<br>"
             "Word count: %{customdata[1]:,}<extra></extra>"
         ),
         showlegend=False,
     ))
     scatter.update_layout(
-        **PLOT_LAYOUT,
-        margin=dict(l=48, r=16, t=16, b=48),
-        hovermode="closest",
+        **PLOT_LAYOUT, margin=dict(l=48, r=16, t=16, b=48), hovermode="closest",
         xaxis=dict(**AXIS_DEFAULTS, title="Sentiment Polarity  (positive − negative)",
                    range=[-1, 1], zeroline=False),
         yaxis=dict(**AXIS_DEFAULTS, title="30D Return (%)",
                    tickformat="+.1f", ticksuffix="%", zeroline=False),
     )
 
-    # ── Histogram ────────────────────────────────────────────────────────────
     pol = filtered["polarity"].values
     counts, edges = np.histogram(pol, bins=8)
     centers = (edges[:-1] + edges[1:]) / 2
-
-    # Gradient: red for negative bins, green for positive; intensity by distance from 0
     max_abs = max(abs(centers.min()), abs(centers.max())) or 1
     bar_colors = []
     for c in centers:
-        t = abs(c) / max_abs        # 0 = near zero, 1 = extreme
+        t = abs(c) / max_abs
         if c < 0:
-            r = int(180 + t * 51)   # 180→231
-            bar_colors.append(f"rgba({r},76,60,0.85)")
+            bar_colors.append(f"rgba({int(180 + t*51)},76,60,0.85)")
         else:
-            g = int(150 + t * 54)   # 150→204
-            bar_colors.append(f"rgba(46,{g},113,0.85)")
+            bar_colors.append(f"rgba(46,{int(150 + t*54)},113,0.85)")
 
     hist = go.Figure()
     hist.add_trace(go.Bar(
-        x=[f"{c:.2f}" for c in centers],
-        y=counts,
-        marker_color=bar_colors,
-        marker_line=dict(width=0),
+        x=[f"{c:.2f}" for c in centers], y=counts,
+        marker_color=bar_colors, marker_line=dict(width=0),
         hovertemplate="Polarity %{x}: <b>%{y} filings</b><extra></extra>",
     ))
     hist.update_layout(
-        **PLOT_LAYOUT,
-        margin=dict(l=48, r=16, t=16, b=48),
-        bargap=0.08,
+        **PLOT_LAYOUT, margin=dict(l=48, r=16, t=16, b=48), bargap=0.08,
         xaxis=dict(**AXIS_DEFAULTS, title="Sentiment Polarity"),
         yaxis=dict(**AXIS_DEFAULTS, title="Filings"),
     )
-
     return scatter, hist
 
 
@@ -1619,37 +1579,32 @@ def update_distribution(company_selections, mktcap_tiers, sentiment, selected_ti
     Output("mktcap-counter", "children"),
     Output("keyword-pills",  "children"),
     Input({"type": "company-filter", "index": ALL}, "value"),
-    Input("mktcap-filter",   "value"),
-    Input("sentiment-filter","value"),
-    Input("feature-select",  "value"),
-    Input("return-horizon",  "value"),
-    Input("selected-ticker", "data"),
+    Input("mktcap-filter",    "value"),
+    Input("sentiment-filter", "value"),
+    Input("feature-select",   "value"),
+    Input("return-horizon",   "value"),
+    Input("selected-ticker",  "data"),
+    Input("data-ts",          "data"),
 )
 def update_charts(company_selections, mktcap_tiers, sentiment, feature, return_col,
-                  selected_ticker):
-    # Flatten all checked tickers across all sector groups
+                  selected_ticker, _ts):
+    data = get_df()
     selected_tickers = [t for group in (company_selections or []) if group for t in group]
     total_companies = sum(len(v) for v in SECTOR_TICKERS.values())
     sector_counter = f"{len(selected_tickers)}/{total_companies}"
+    mktcap_counter = f"{len(mktcap_tiers) if mktcap_tiers else 0}/{len(ALL_MKTCAP_TIERS)}"
 
-    n_tiers = len(mktcap_tiers) if mktcap_tiers else 0
-    total_tiers = len(ALL_MKTCAP_TIERS)
-    mktcap_counter = f"{n_tiers}/{total_tiers}"
-
-    # Apply AND filters
-    mask = pd.Series(True, index=df.index)
+    mask = pd.Series(True, index=data.index)
     if selected_tickers:
-        mask &= df["ticker"].isin(selected_tickers)
+        mask &= data["ticker"].isin(selected_tickers)
     if mktcap_tiers:
-        mask &= df["market_cap_tier"].isin(mktcap_tiers) | (df["market_cap_tier"] == "Unknown")
+        mask &= data["market_cap_tier"].isin(mktcap_tiers) | (data["market_cap_tier"] == "Unknown")
     if sentiment and sentiment != "ALL":
-        mask &= df["sentiment_band"] == sentiment
-    # Row drill-down overrides cohort filters for charts.
-    # Only apply if ticker actually exists in the current cohort (guards spurious store values).
-    if selected_ticker and selected_ticker in df.loc[mask, "ticker"].values:
-        mask &= df["ticker"] == selected_ticker
+        mask &= data["sentiment_band"] == sentiment
+    if selected_ticker and selected_ticker in data.loc[mask, "ticker"].values:
+        mask &= data["ticker"] == selected_ticker
 
-    filtered = df[mask].copy()
+    filtered = data[mask].copy()
 
     if filtered.empty:
         empty = go.Figure()
@@ -1663,33 +1618,23 @@ def update_charts(company_selections, mktcap_tiers, sentiment, feature, return_c
         return empty, empty, empty_cards, sector_counter, mktcap_counter, html.Div()
 
     feature_label = FEATURES[feature]
-    return_label = (
-        return_col.replace("_pct", "")
-                  .replace("return_", "")
-                  .replace("d", " day return %")
-    )
-
-    TRANSITION = dict(duration=400, easing="cubic-in-out")
-
+    return_label  = (return_col.replace("_pct", "").replace("return_", "")
+                               .replace("d", " day return %"))
+    TRANSITION    = dict(duration=400, easing="cubic-in-out")
     visible_tickers = sorted(filtered["ticker"].unique())
 
-    # Scatter plot — per-ticker dots + one overall trend line
     scatter = go.Figure()
     for idx, ticker in enumerate(visible_tickers):
-        t_df = filtered[filtered["ticker"] == ticker]
+        t_df  = filtered[filtered["ticker"] == ticker]
         color = CHART_COLORS[idx % len(CHART_COLORS)]
         scatter.add_trace(go.Scatter(
-            x=t_df[feature],
-            y=t_df[return_col],
-            mode="markers",
-            name=ticker,
+            x=t_df[feature], y=t_df[return_col],
+            mode="markers", name=ticker,
             marker=dict(color=color, size=8, opacity=0.85,
                         line=dict(width=1, color="rgba(255,255,255,0.2)")),
             hovertemplate=(
-                f"<b>{ticker}</b><br>"
-                f"Date: %{{customdata}}<br>"
-                f"{feature_label}: %{{x:.2f}}<br>"
-                f"Return: %{{y:.1f}}%<extra></extra>"
+                f"<b>{ticker}</b><br>Date: %{{customdata}}<br>"
+                f"{feature_label}: %{{x:.2f}}<br>Return: %{{y:.1f}}%<extra></extra>"
             ),
             customdata=t_df["filed_at"].dt.strftime("%Y-%m-%d"),
         ))
@@ -1701,69 +1646,51 @@ def update_charts(company_selections, mktcap_tiers, sentiment, feature, return_c
         trend_rgba = "rgba(46,204,113,0.6)" if r > 0 else "rgba(231,76,60,0.6)"
         scatter.add_trace(go.Scatter(
             x=[x0, x1], y=[m * x0 + b, m * x1 + b],
-            mode="lines",
-            name=f"Trend (r={r:.2f})",
+            mode="lines", name=f"Trend (r={r:.2f})",
             line=dict(color=trend_rgba, width=1.5, dash="dash"),
         ))
 
     scatter.update_layout(
-        title=dict(
-            text=f"{feature_label} vs {return_label.title()}",
-            font=dict(family="Inter", size=13, color=TEXT_PRIMARY),
-        ),
+        title=dict(text=f"{feature_label} vs {return_label.title()}",
+                   font=dict(family="Inter", size=13, color=TEXT_PRIMARY)),
         xaxis=axis(feature_label),
         yaxis=axis("Return (%)", tickformat=".1f", ticksuffix="%", zeroline=True),
-        margin=dict(l=56, r=24, t=52, b=64),
-        hovermode="closest",
-        transition=TRANSITION,
-        **PLOT_LAYOUT,
+        margin=dict(l=56, r=24, t=52, b=64), hovermode="closest",
+        transition=TRANSITION, **PLOT_LAYOUT,
     )
 
-    # Time series — per-ticker lines
     time_fig = go.Figure()
     for idx, ticker in enumerate(visible_tickers):
         color = CHART_COLORS[idx % len(CHART_COLORS)]
-        t_df = filtered[filtered["ticker"] == ticker].sort_values("filed_at")
+        t_df  = filtered[filtered["ticker"] == ticker].sort_values("filed_at")
         time_fig.add_trace(go.Scatter(
-            x=t_df["filed_at"],
-            y=t_df[feature],
-            mode="lines+markers",
-            name=ticker,
-            line=dict(color=color, width=1.5),
-            marker=dict(size=5, color=color),
+            x=t_df["filed_at"], y=t_df[feature],
+            mode="lines+markers", name=ticker,
+            line=dict(color=color, width=1.5), marker=dict(size=5, color=color),
             hovertemplate=(
-                f"<b>{ticker}</b><br>"
-                f"Date: %{{x|%Y-%m-%d}}<br>"
+                f"<b>{ticker}</b><br>Date: %{{x|%Y-%m-%d}}<br>"
                 f"{feature_label}: %{{y:.2f}}<extra></extra>"
             ),
         ))
 
     time_fig.update_layout(
-        title=dict(
-            text=f"{feature_label} Over Time",
-            font=dict(family="Inter", size=13, color=TEXT_PRIMARY),
-        ),
+        title=dict(text=f"{feature_label} Over Time",
+                   font=dict(family="Inter", size=13, color=TEXT_PRIMARY)),
         xaxis=dict(title="Filing Date", **AXIS_DEFAULTS),
         yaxis=dict(title=feature_label, **AXIS_DEFAULTS),
-        margin=dict(l=56, r=24, t=52, b=64),
-        hovermode="x unified",
-        transition=TRANSITION,
-        **PLOT_LAYOUT,
+        margin=dict(l=56, r=24, t=52, b=64), hovermode="x unified",
+        transition=TRANSITION, **PLOT_LAYOUT,
     )
 
-    # Metric cards
-    clean = filtered[[feature, return_col]].dropna()
-    corr, pvalue = (
-        stats.spearmanr(clean[feature], clean[return_col])
-        if len(clean) > 3 else (0, 1)
-    )
-    median = clean[feature].median() if len(clean) > 0 else 0
+    corr, pvalue = (stats.spearmanr(clean[feature], clean[return_col])
+                    if len(clean) > 3 else (0, 1))
+    median  = clean[feature].median() if len(clean) > 0 else 0
     correct = (
-        ((clean[feature] > median) & (clean[return_col] > 0))
-        | ((clean[feature] <= median) & (clean[return_col] <= 0))
+        ((clean[feature] > median) & (clean[return_col] > 0)) |
+        ((clean[feature] <= median) & (clean[return_col] <= 0))
     ).sum()
     win_rate = (correct / len(clean) * 100) if len(clean) > 0 else 0
-    p_color = GREEN if pvalue < 0.05 else RED
+    p_color  = GREEN if pvalue < 0.05 else RED
 
     metric_cards = [
         build_metric_card("Spearman r", f"{corr:.4f}", GREEN if corr > 0 else RED),
@@ -1772,15 +1699,12 @@ def update_charts(company_selections, mktcap_tiers, sentiment, feature, return_c
         build_metric_card("N",          str(len(clean))),
     ]
 
-    # Keyword pressure — uses cohort-level filter (no ticker drill-down)
-    cohort_texts = df[
-        df["ticker"].isin(filtered["ticker"].unique())
+    cohort_texts = data[
+        data["ticker"].isin(filtered["ticker"].unique())
     ]["prepared_remarks"].dropna().tolist()
-    freq = keyword_frequency(cohort_texts)
-    kw_pills = build_keyword_pills(freq)
+    kw_pills = build_keyword_pills(keyword_frequency(cohort_texts))
 
     return scatter, time_fig, metric_cards, sector_counter, mktcap_counter, kw_pills
-
 
 
 if __name__ == "__main__":

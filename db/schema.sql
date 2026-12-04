@@ -50,3 +50,8 @@ CREATE TABLE IF NOT EXISTS price_snapshots (
     return_90d FLOAT,
     UNIQUE(company_id, filing_date)
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   VARCHAR(50) PRIMARY KEY,
+    value TEXT
+);
