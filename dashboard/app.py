@@ -190,6 +190,22 @@ FEATURES = {
     "finbert_negative_z":  "FinBERT Negative (z)",
 }
 
+# Plain-English dropdown labels (shown in the selector, more readable than FEATURES)
+FEATURE_DISPLAY_LABELS = {
+    "hedging_score":       "Hedging Score — how often did they hedge?",
+    "uncertainty_score":   "Uncertainty Score — how much risk language?",
+    "specificity_score":   "Specificity Score — how precise was the language?",
+    "fog_index":           "Fog Index — how complex was the writing?",
+    "finbert_positive":    "FinBERT Positive — optimistic tone (AI)",
+    "finbert_negative":    "FinBERT Negative — pessimistic tone (AI)",
+    "hedging_score_z":     "Hedging Score (normalized vs. company avg)",
+    "uncertainty_score_z": "Uncertainty Score (normalized vs. company avg)",
+    "specificity_score_z": "Specificity Score (normalized vs. company avg)",
+    "fog_index_z":         "Fog Index (normalized vs. company avg)",
+    "finbert_positive_z":  "FinBERT Positive (normalized vs. company avg)",
+    "finbert_negative_z":  "FinBERT Negative (normalized vs. company avg)",
+}
+
 # Plain-English descriptions shown below the feature dropdown
 FEATURE_DESCRIPTIONS = {
     "hedging_score": (
@@ -272,9 +288,14 @@ def compute_findings(data: pd.DataFrame) -> list[dict]:
 
 
 def _finding_interpretation(feature_label: str, r: float, horizon: str) -> str:
-    direction = "→ higher" if r > 0 else "→ lower"
-    strength = "strong" if abs(r) > 0.5 else "moderate"
-    return f"{strength} signal {direction} {horizon} returns"
+    direction = "higher" if r > 0 else "lower"
+    if abs(r) > 0.5:
+        strength = "Strong signal"
+    elif abs(r) > 0.3:
+        strength = "Moderate signal"
+    else:
+        strength = "Weak signal"
+    return f"{strength} — higher {feature_label.split()[0].lower()} → {direction} {horizon} returns"
 
 
 def build_findings_table(findings: list[dict]) -> html.Div:
@@ -358,8 +379,8 @@ def build_findings_table(findings: list[dict]) -> html.Div:
     ])
 
 
-def build_metric_card(label: str, value: str, color: str = GREEN) -> html.Div:
-    return html.Div([
+def build_metric_card(label: str, value: str, color: str = GREEN, subtitle: str = "") -> html.Div:
+    children = [
         html.Div(label, style={
             "fontFamily": "Inter", "fontSize": "10px", "fontWeight": "600",
             "color": NEUTRAL, "textTransform": "uppercase", "letterSpacing": "0.08em",
@@ -369,18 +390,30 @@ def build_metric_card(label: str, value: str, color: str = GREEN) -> html.Div:
             "fontFamily": "JetBrains Mono", "fontSize": "26px",
             "color": color, "fontWeight": "400",
         }),
-    ], style={
+    ]
+    if subtitle:
+        children.append(html.Div(subtitle, style={
+            "fontFamily": "Inter", "fontSize": "10px", "color": TEXT_SECONDARY,
+            "marginTop": "6px", "fontStyle": "italic",
+        }))
+    return html.Div(children, style={
         "background": BG_CARD, "border": f"1px solid {BORDER}",
         "borderBottom": f"2px solid {GREEN}", "borderRadius": "8px",
         "padding": "14px 18px", "flex": "1", "minWidth": "120px",
     })
 
 
-def build_headline_metric_card(label: str, value: str, color: str = GREEN) -> html.Div:
-    return html.Div([
+def build_headline_metric_card(label: str, value: str, color: str = GREEN, subtitle: str = "") -> html.Div:
+    children = [
         html.Div(label, className="metric-label"),
         html.Div(value, className="metric-value", style={"color": color}),
-    ], className="metric-card--headline")
+    ]
+    if subtitle:
+        children.append(html.Div(subtitle, style={
+            "fontFamily": "Inter", "fontSize": "10px", "color": TEXT_SECONDARY,
+            "marginTop": "5px", "fontStyle": "italic",
+        }))
+    return html.Div(children, className="metric-card--headline")
 
 
 def _panel_header(label: str, counter_id: str) -> html.Div:
@@ -700,6 +733,70 @@ app.layout = html.Div([
                             "padding": "20px 24px", "marginBottom": "24px",
                         }),
 
+                        # How to use — 3-step guide
+                        html.Div([
+                            html.Div("HOW TO READ THIS", style={
+                                "fontFamily": "JetBrains Mono", "fontSize": "10px", "fontWeight": "700",
+                                "color": NEUTRAL, "letterSpacing": "0.12em", "textTransform": "uppercase",
+                                "marginBottom": "14px",
+                            }),
+                            html.Div([
+                                html.Div([
+                                    html.Div("01", style={
+                                        "fontFamily": "JetBrains Mono", "fontSize": "24px",
+                                        "color": GREEN, "fontWeight": "400", "marginBottom": "6px",
+                                    }),
+                                    html.Div("Go to Explore", style={
+                                        "fontFamily": "Inter", "fontSize": "13px", "fontWeight": "700",
+                                        "color": TEXT_PRIMARY, "marginBottom": "4px",
+                                    }),
+                                    html.P(
+                                        "Filter companies by sector, market cap, or sentiment. "
+                                        "All charts update live.",
+                                        style={"fontFamily": "Inter", "fontSize": "12px",
+                                               "color": TEXT_SECONDARY, "lineHeight": "1.6", "margin": "0"},
+                                    ),
+                                ], style={"flex": "1", "padding": "0 16px 0 0",
+                                          "borderRight": f"1px solid {BORDER}"}),
+                                html.Div([
+                                    html.Div("02", style={
+                                        "fontFamily": "JetBrains Mono", "fontSize": "24px",
+                                        "color": GREEN, "fontWeight": "400", "marginBottom": "6px",
+                                    }),
+                                    html.Div("Pick a language feature", style={
+                                        "fontFamily": "Inter", "fontSize": "13px", "fontWeight": "700",
+                                        "color": TEXT_PRIMARY, "marginBottom": "4px",
+                                    }),
+                                    html.P(
+                                        "Scroll to Section 06 — Measure. Choose how you want to score "
+                                        "each filing: hedging, specificity, tone, or complexity.",
+                                        style={"fontFamily": "Inter", "fontSize": "12px",
+                                               "color": TEXT_SECONDARY, "lineHeight": "1.6", "margin": "0"},
+                                    ),
+                                ], style={"flex": "1", "padding": "0 16px",
+                                          "borderRight": f"1px solid {BORDER}"}),
+                                html.Div([
+                                    html.Div("03", style={
+                                        "fontFamily": "JetBrains Mono", "fontSize": "24px",
+                                        "color": GREEN, "fontWeight": "400", "marginBottom": "6px",
+                                    }),
+                                    html.Div("Check the signal", style={
+                                        "fontFamily": "Inter", "fontSize": "13px", "fontWeight": "700",
+                                        "color": TEXT_PRIMARY, "marginBottom": "4px",
+                                    }),
+                                    html.P(
+                                        "See the Spearman r and p-value. If p < 0.05 the signal is "
+                                        "statistically significant. Browse all signals in Findings.",
+                                        style={"fontFamily": "Inter", "fontSize": "12px",
+                                               "color": TEXT_SECONDARY, "lineHeight": "1.6", "margin": "0"},
+                                    ),
+                                ], style={"flex": "1", "padding": "0 0 0 16px"}),
+                            ], style={"display": "flex", "gap": "0"}),
+                        ], style={
+                            "background": BG_CARD, "border": f"1px solid {BORDER}",
+                            "borderRadius": "8px", "padding": "20px 24px", "marginBottom": "24px",
+                        }),
+
                         # Dynamic overview cards + top finding
                         html.Div(id="overview-content"),
 
@@ -714,8 +811,28 @@ app.layout = html.Div([
                     selected_style=TAB_SELECTED_STYLE,
                     children=[html.Div([
 
-                        html.Div("01 / COHORT", className="section-eyebrow",
-                                 style={"marginTop": "28px"}),
+                        # Explore callout banner
+                        html.Div([
+                            html.Span("How this works: ", style={
+                                "fontFamily": "Inter", "fontWeight": "700",
+                                "fontSize": "13px", "color": TEXT_PRIMARY,
+                            }),
+                            html.Span(
+                                "Use the filters below to narrow the company universe. "
+                                "Then scroll to Section 06 to pick a language feature and see how it "
+                                "correlates with stock returns after the filing date. "
+                                "Every chart updates instantly.",
+                                style={"fontFamily": "Inter", "fontSize": "13px", "color": TEXT_SECONDARY},
+                            ),
+                        ], style={
+                            "background": "rgba(46,204,113,0.05)",
+                            "border": f"1px solid rgba(46,204,113,0.2)",
+                            "borderLeft": f"3px solid {GREEN}",
+                            "borderRadius": "6px", "padding": "12px 18px",
+                            "marginBottom": "24px", "marginTop": "28px",
+                        }),
+
+                        html.Div("01 / COHORT", className="section-eyebrow"),
                         html.H2("Shape the cohort", style={
                             "fontFamily": "Inter", "fontSize": "28px", "fontWeight": "700",
                             "color": TEXT_PRIMARY, "margin": "6px 0 8px 0", "letterSpacing": "-0.01em",
@@ -1042,7 +1159,8 @@ app.layout = html.Div([
                                 }),
                                 dcc.Dropdown(
                                     id="feature-select",
-                                    options=[{"label": v, "value": k} for k, v in FEATURES.items()],
+                                    options=[{"label": FEATURE_DISPLAY_LABELS.get(k, v), "value": k}
+                                             for k, v in FEATURES.items()],
                                     value="specificity_score",
                                     clearable=False,
                                     style={
@@ -1274,10 +1392,13 @@ def update_overview(ts):
 
         # Metric cards for top signal
         html.Div([
-            build_headline_metric_card("Spearman r", f"{corr:.4f}"),
-            build_headline_metric_card("P-Value", f"{pvalue:.4f}", p_color),
-            build_headline_metric_card("Win Rate", f"{win_rate:.1f}%"),
-            build_headline_metric_card("N", str(len(clean))),
+            build_headline_metric_card("Spearman r", f"{corr:.4f}", GREEN,
+                "strong link" if abs(corr) > 0.5 else "moderate link" if abs(corr) > 0.3 else "weak link"),
+            build_headline_metric_card("P-Value", f"{pvalue:.4f}", p_color,
+                "statistically significant" if pvalue < 0.05 else "not significant"),
+            build_headline_metric_card("Win Rate", f"{win_rate:.1f}%", GREEN,
+                "above chance" if win_rate > 50 else "below chance"),
+            build_headline_metric_card("N", str(len(clean)), GREEN, "data points"),
         ], style={"display": "flex", "gap": "12px", "flexWrap": "wrap", "marginBottom": "12px"}),
 
         html.Div(
@@ -1692,11 +1813,14 @@ def update_charts(company_selections, mktcap_tiers, sentiment, feature, return_c
     win_rate = (correct / len(clean) * 100) if len(clean) > 0 else 0
     p_color  = GREEN if pvalue < 0.05 else RED
 
+    r_strength = "strong link" if abs(corr) > 0.5 else "moderate link" if abs(corr) > 0.3 else "weak link"
+    p_label    = "statistically significant" if pvalue < 0.05 else "not significant"
+    wr_label   = "above chance" if win_rate > 50 else "below chance"
     metric_cards = [
-        build_metric_card("Spearman r", f"{corr:.4f}", GREEN if corr > 0 else RED),
-        build_metric_card("P-Value",    f"{pvalue:.4f}", p_color),
-        build_metric_card("Win Rate",   f"{win_rate:.1f}%"),
-        build_metric_card("N",          str(len(clean))),
+        build_metric_card("Spearman r", f"{corr:.4f}", GREEN if corr > 0 else RED, r_strength),
+        build_metric_card("P-Value",    f"{pvalue:.4f}", p_color, p_label),
+        build_metric_card("Win Rate",   f"{win_rate:.1f}%", GREEN, wr_label),
+        build_metric_card("N",          str(len(clean)), GREEN, "data points"),
     ]
 
     cohort_texts = data[
