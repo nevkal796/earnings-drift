@@ -54,7 +54,7 @@ def ingest_company(ticker: str, name: str, limit: int = 20):
     # Step 1: get CIK
     cik = get_cik(ticker)
     if not cik:
-        print(f"  ✗ Could not find CIK for {ticker}")
+        print(f"  SKIP Could not find CIK for {ticker}")
         return
     print(f"  CIK: {cik}")
 
@@ -87,10 +87,10 @@ def ingest_company(ticker: str, name: str, limit: int = 20):
             # Step 6: save transcript to DB
             insert_transcript(filing_id=filing_id, raw_text=text)
             saved += 1
-            print(f"  ✓ {f['filed']} — {len(text):,} chars saved")
+            print(f"  OK {f['filed']} — {len(text):,} chars saved")
         else:
             skipped += 1
-            print(f"  ✗ {f['filed']} — no EX-99.1 found")
+            print(f"  SKIP {f['filed']} — no EX-99.1 found")
 
         time.sleep(0.12)
 

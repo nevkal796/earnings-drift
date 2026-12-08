@@ -108,7 +108,7 @@ def run_price_pipeline():
             save_price_snapshot(company_id, data)
             r30 = f"{data['return_30d']*100:.2f}%" if data['return_30d'] else "N/A"
             r90 = f"{data['return_90d']*100:.2f}%" if data['return_90d'] else "N/A"
-            print(f"✓ close=${data['close_price']} 30d={r30} 90d={r90}")
+            print(f"OK close=${data['close_price']} 30d={r30} 90d={r90}")
             saved += 1
         else:
             print("✗ no price data")

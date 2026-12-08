@@ -41,7 +41,7 @@ def clean_all_transcripts():
             transcript_id
         ))
 
-        qa_status = "✓ Q&A" if result["has_qa"] else "✗ no Q&A"
+        qa_status = "OK Q&A" if result["has_qa"] else "SKIP no Q&A"
         print(f"  [{ticker}] transcript {transcript_id} — "
               f"{result['word_count']:,} words — {qa_status}")
 
