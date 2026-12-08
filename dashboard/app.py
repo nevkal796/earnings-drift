@@ -656,6 +656,7 @@ app.layout = html.Div([
     dcc.Store(id="data-ts", data=0),
     dcc.Store(id="selected-ticker", data=None),
     dcc.Store(id="cohort-sort", data={"col": "drift_30d", "dir": "desc"}),
+    dcc.Store(id="filter-drawer-open", data=False),
 
     # Ticker tape
     html.Div(
@@ -844,108 +845,6 @@ app.layout = html.Div([
                                    "color": TEXT_SECONDARY, "margin": "0 0 24px 0"}
                         ),
 
-                        # Four filter panels
-                        html.Div([
-
-                            # PANEL 1 — SECTOR
-                            html.Div([
-                                _panel_header("SECTOR", "sector-counter"),
-                                html.Div([
-                                    html.Details([
-                                        html.Summary([
-                                            html.Span(sector, className="sector-tree-label"),
-                                            html.Span(f"{len(tickers)}", className="sector-tree-count"),
-                                        ], className="sector-tree-summary"),
-                                        dcc.Checklist(
-                                            id={"type": "company-filter", "index": sector},
-                                            options=[{"label": f" {t}", "value": t} for t in tickers],
-                                            value=tickers,
-                                            className="filter-checklist company-checklist",
-                                            labelStyle={
-                                                "display": "flex", "alignItems": "center",
-                                                "color": TEXT_SECONDARY, "fontFamily": "JetBrains Mono",
-                                                "fontSize": "11px", "marginBottom": "4px", "cursor": "pointer",
-                                            },
-                                            inputStyle={"accentColor": GREEN, "marginRight": "8px"},
-                                        ),
-                                    ], className="sector-tree-item")
-                                    for sector, tickers in sorted(SECTOR_TICKERS.items())
-                                ]),
-                            ], style={**PANEL_CARD, "minWidth": "220px", "maxWidth": "280px"}),
-
-                            # PANEL 2 — MARKET CAP
-                            html.Div([
-                                _panel_header("MARKET CAP", "mktcap-counter"),
-                                html.P("Mega >$500B · Large $50–500B",
-                                       style={"fontFamily": "Inter", "fontSize": "11px",
-                                              "color": NEUTRAL, "margin": "0 0 10px 0"}),
-                                dcc.Checklist(
-                                    id="mktcap-filter",
-                                    options=[{"label": f"  {t}", "value": t} for t in ALL_MKTCAP_TIERS],
-                                    value=ALL_MKTCAP_TIERS,
-                                    className="filter-checklist",
-                                    labelStyle={
-                                        "display": "flex", "alignItems": "center",
-                                        "color": TEXT_PRIMARY, "fontFamily": "Inter",
-                                        "fontSize": "12px", "marginBottom": "6px", "cursor": "pointer",
-                                    },
-                                    inputStyle={"accentColor": GREEN, "marginRight": "8px"},
-                                ),
-                            ], style=PANEL_CARD),
-
-                            # PANEL 3 — SENTIMENT BAND
-                            html.Div([
-                                html.Div([
-                                    html.Span("SENTIMENT BAND", style={
-                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                        "fontWeight": "500", "color": TEXT_SECONDARY,
-                                        "textTransform": "uppercase", "letterSpacing": "0.12em",
-                                    }),
-                                ], style={"marginBottom": "12px", "paddingBottom": "10px",
-                                          "borderBottom": f"1px solid {BORDER}"}),
-                                html.P("FinBERT polarity: BULL > +0.1 · BEAR < −0.1",
-                                       style={"fontFamily": "Inter", "fontSize": "11px",
-                                              "color": NEUTRAL, "margin": "0 0 10px 0"}),
-                                html.Div(dcc.RadioItems(
-                                    id="sentiment-filter",
-                                    options=[
-                                        {"label": "ALL",     "value": "ALL"},
-                                        {"label": "BULL",    "value": "BULL"},
-                                        {"label": "NEUTRAL", "value": "NEUTRAL"},
-                                        {"label": "BEAR",    "value": "BEAR"},
-                                    ],
-                                    value="ALL",
-                                    inline=False,
-                                ), className="pill-filter"),
-                            ], style=PANEL_CARD),
-
-                            # PANEL 4 — RETURN HORIZON
-                            html.Div([
-                                html.Div([
-                                    html.Span("HORIZON", style={
-                                        "fontFamily": "JetBrains Mono", "fontSize": "10px",
-                                        "fontWeight": "500", "color": TEXT_SECONDARY,
-                                        "textTransform": "uppercase", "letterSpacing": "0.12em",
-                                    }),
-                                ], style={"marginBottom": "12px", "paddingBottom": "10px",
-                                          "borderBottom": f"1px solid {BORDER}"}),
-                                html.P("Calendar days after filing date",
-                                       style={"fontFamily": "Inter", "fontSize": "11px",
-                                              "color": NEUTRAL, "margin": "0 0 10px 0"}),
-                                html.Div(dcc.RadioItems(
-                                    id="return-horizon",
-                                    options=[
-                                        {"label": "30D", "value": "return_30d_pct"},
-                                        {"label": "60D", "value": "return_60d_pct"},
-                                        {"label": "90D", "value": "return_90d_pct"},
-                                    ],
-                                    value="return_30d_pct",
-                                    inline=False,
-                                ), className="pill-filter"),
-                            ], style=PANEL_CARD),
-
-                        ], style={"display": "flex", "gap": "12px", "flexWrap": "wrap",
-                                  "marginBottom": "28px"}),
 
                         # ── 02 / Cohort table ────────────────────────────
                         html.Div([
@@ -1248,6 +1147,113 @@ app.layout = html.Div([
         ),
     ], style={"maxWidth": "1200px", "margin": "0 auto", "padding": "0 24px 40px 24px"}),
 
+    # ── Floating filter button (FAB) ─────────────────────────────────────────
+    html.Button(
+        [html.Span("⚙", style={"fontSize": "14px"}), " Filters"],
+        id="filter-fab-btn",
+        n_clicks=0,
+        className="filter-fab",
+    ),
+
+    # ── Backdrop ─────────────────────────────────────────────────────────────
+    html.Div(id="filter-drawer-backdrop", className="filter-drawer-backdrop",
+             n_clicks=0),
+
+    # ── Drawer panel ─────────────────────────────────────────────────────────
+    html.Div([
+        html.Div([
+            html.Span("Filters", className="filter-drawer-title"),
+            html.Button("✕", id="filter-drawer-close-btn", n_clicks=0,
+                        className="filter-drawer-close"),
+        ], className="filter-drawer-header"),
+
+        html.Div([
+            # SECTOR
+            html.Div([
+                html.Div("Sector", className="filter-drawer-section-title"),
+                html.Div([
+                    html.Details([
+                        html.Summary([
+                            html.Span(sector, className="sector-tree-label"),
+                            html.Span(f"{len(tickers)}", className="sector-tree-count"),
+                        ], className="sector-tree-summary"),
+                        dcc.Checklist(
+                            id={"type": "company-filter", "index": sector},
+                            options=[{"label": f" {t}", "value": t} for t in tickers],
+                            value=tickers,
+                            className="filter-checklist company-checklist",
+                            labelStyle={
+                                "display": "flex", "alignItems": "center",
+                                "color": TEXT_SECONDARY, "fontFamily": "JetBrains Mono",
+                                "fontSize": "11px", "marginBottom": "4px", "cursor": "pointer",
+                            },
+                            inputStyle={"accentColor": GREEN, "marginRight": "8px"},
+                        ),
+                    ], className="sector-tree-item")
+                    for sector, tickers in sorted(SECTOR_TICKERS.items())
+                ]),
+            ], className="filter-drawer-section"),
+
+            # MARKET CAP
+            html.Div([
+                html.Div("Market Cap", className="filter-drawer-section-title"),
+                html.P("Mega >$500B · Large $50–500B",
+                       style={"fontFamily": "Inter", "fontSize": "11px",
+                              "color": NEUTRAL, "margin": "0 0 8px 0"}),
+                dcc.Checklist(
+                    id="mktcap-filter",
+                    options=[{"label": f"  {t}", "value": t} for t in ALL_MKTCAP_TIERS],
+                    value=ALL_MKTCAP_TIERS,
+                    className="filter-checklist",
+                    labelStyle={
+                        "display": "flex", "alignItems": "center",
+                        "color": TEXT_PRIMARY, "fontFamily": "Inter",
+                        "fontSize": "12px", "marginBottom": "6px", "cursor": "pointer",
+                    },
+                    inputStyle={"accentColor": GREEN, "marginRight": "8px"},
+                ),
+            ], className="filter-drawer-section"),
+
+            # SENTIMENT
+            html.Div([
+                html.Div("Sentiment Band", className="filter-drawer-section-title"),
+                html.P("FinBERT polarity: BULL > +0.1 · BEAR < −0.1",
+                       style={"fontFamily": "Inter", "fontSize": "11px",
+                              "color": NEUTRAL, "margin": "0 0 8px 0"}),
+                html.Div(dcc.RadioItems(
+                    id="sentiment-filter",
+                    options=[
+                        {"label": "ALL",     "value": "ALL"},
+                        {"label": "BULL",    "value": "BULL"},
+                        {"label": "NEUTRAL", "value": "NEUTRAL"},
+                        {"label": "BEAR",    "value": "BEAR"},
+                    ],
+                    value="ALL",
+                    inline=False,
+                ), className="pill-filter"),
+            ], className="filter-drawer-section"),
+
+            # HORIZON
+            html.Div([
+                html.Div("Return Horizon", className="filter-drawer-section-title"),
+                html.P("Calendar days after filing date",
+                       style={"fontFamily": "Inter", "fontSize": "11px",
+                              "color": NEUTRAL, "margin": "0 0 8px 0"}),
+                html.Div(dcc.RadioItems(
+                    id="return-horizon",
+                    options=[
+                        {"label": "30D", "value": "return_30d_pct"},
+                        {"label": "60D", "value": "return_60d_pct"},
+                        {"label": "90D", "value": "return_90d_pct"},
+                    ],
+                    value="return_30d_pct",
+                    inline=False,
+                ), className="pill-filter"),
+            ], className="filter-drawer-section"),
+
+        ], className="filter-drawer-body"),
+    ], id="filter-drawer", className="filter-drawer"),
+
 ], style={
     "background": BG_OBSIDIAN, "minHeight": "100vh",
     "color": TEXT_PRIMARY, "fontFamily": "Inter, sans-serif",
@@ -1257,6 +1263,25 @@ app.layout = html.Div([
 # ---------------------------------------------------------------------------
 # Callbacks
 # ---------------------------------------------------------------------------
+
+@app.callback(
+    Output("filter-drawer-open",    "data"),
+    Output("filter-drawer",         "className"),
+    Output("filter-drawer-backdrop","className"),
+    Output("filter-fab-btn",        "className"),
+    Input("filter-fab-btn",         "n_clicks"),
+    Input("filter-drawer-close-btn","n_clicks"),
+    Input("filter-drawer-backdrop", "n_clicks"),
+    State("filter-drawer-open",     "data"),
+    prevent_initial_call=True,
+)
+def toggle_filter_drawer(fab_clicks, close_clicks, backdrop_clicks, is_open):
+    new_open = not is_open
+    drawer_cls   = "filter-drawer is-open" if new_open else "filter-drawer"
+    backdrop_cls = "filter-drawer-backdrop is-open" if new_open else "filter-drawer-backdrop"
+    fab_cls      = "filter-fab is-open" if new_open else "filter-fab"
+    return new_open, drawer_cls, backdrop_cls, fab_cls
+
 
 @app.callback(
     Output("data-ts", "data"),
