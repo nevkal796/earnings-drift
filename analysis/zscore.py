@@ -1,6 +1,7 @@
 import pandas as pd
 from scipy import stats
 from ingestion.loader import get_connection
+from analysis.metrics import one_row_per_filing
 
 
 def load_dataset() -> pd.DataFrame:
@@ -10,6 +11,7 @@ def load_dataset() -> pd.DataFrame:
         SELECT
             c.ticker,
             c.sector,
+            f.id AS filing_id,
             f.filed_at,
             lf.hedging_score,
             lf.uncertainty_score,
@@ -32,9 +34,9 @@ def load_dataset() -> pd.DataFrame:
         AND lf.hedging_score < 30
         AND lf.fog_index < 35
         AND t.word_count > 200
-        ORDER BY c.ticker, f.filed_at
+        ORDER BY c.ticker, f.filed_at, f.id, t.id
     """
-    df = pd.read_sql(query, conn)
+    df = one_row_per_filing(pd.read_sql(query, conn))
     conn.close()
     return df
 

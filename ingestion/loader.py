@@ -63,15 +63,15 @@ def insert_transcript(filing_id: int, raw_text: str) -> int:
     conn = get_connection()
     cur = conn.cursor()
     word_count = len(raw_text.split())
-    cur.execute("""
-        INSERT INTO transcripts (filing_id, raw_text, word_count)
-        VALUES (%s, %s, %s)
-        ON CONFLICT DO NOTHING
-        RETURNING id
-    """, (filing_id, raw_text, word_count))
+    # filing_id has no unique constraint, so check before inserting
+    cur.execute("SELECT id FROM transcripts WHERE filing_id = %s ORDER BY id LIMIT 1", (filing_id,))
     row = cur.fetchone()
     if row is None:
-        cur.execute("SELECT id FROM transcripts WHERE filing_id = %s", (filing_id,))
+        cur.execute("""
+            INSERT INTO transcripts (filing_id, raw_text, word_count)
+            VALUES (%s, %s, %s)
+            RETURNING id
+        """, (filing_id, raw_text, word_count))
         row = cur.fetchone()
     transcript_id = row[0]
     conn.commit()

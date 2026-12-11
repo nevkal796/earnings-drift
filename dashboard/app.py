@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from dash import Dash, dcc, html, Input, Output, State, ALL, ctx, no_update
 from scipy import stats
 from ingestion.loader import get_connection
+from analysis.metrics import directional_hit_rate, one_row_per_filing
 from features.hedging import (
     keyword_frequency, HEDGING_TERMS, UNCERTAINTY_TERMS, POSITIVE_SIGNAL_TERMS
 )
@@ -135,7 +136,7 @@ def load_data() -> pd.DataFrame:
     conn = get_connection()
     query = """
         SELECT
-            c.ticker, c.sector, f.filed_at,
+            c.ticker, c.sector, f.id AS filing_id, f.filed_at,
             lf.hedging_score, lf.uncertainty_score, lf.specificity_score,
             lf.fog_index, lf.finbert_positive, lf.finbert_negative,
             ps.close_price, ps.return_30d, ps.return_60d, ps.return_90d,
@@ -150,9 +151,9 @@ def load_data() -> pd.DataFrame:
         AND lf.hedging_score < 30
         AND lf.fog_index < 35
         AND t.word_count > 200
-        ORDER BY c.ticker, f.filed_at
+        ORDER BY c.ticker, f.filed_at, f.id, t.id
     """
-    df = pd.read_sql(query, conn)
+    df = one_row_per_filing(pd.read_sql(query, conn))
     conn.close()
 
     df["filed_at"] = pd.to_datetime(df["filed_at"])
@@ -608,7 +609,7 @@ def _quarter_label(dt) -> str:
 
 RESEARCH_WINDOW = f"{_quarter_label(_min_q)} - {_quarter_label(_max_q)}"
 HERO_SUBHEAD = (
-    f"{df['filed_at'].nunique()} SEC 8-K filings analyzed across "
+    f"{len(df)} SEC 8-K filings analyzed across "
     f"{df['ticker'].nunique()} companies since "
     f"{_min_q.strftime('%B %Y')}, scoring hedging language, numeric specificity, "
     f"and sentiment — then mapped against 30/60/90-day forward returns."
@@ -1333,12 +1334,7 @@ def update_overview(ts):
 
     clean = data[[feature_col, return_col]].dropna()
     corr, pvalue = stats.spearmanr(clean[feature_col], clean[return_col]) if len(clean) > 3 else (0, 1)
-    median = clean[feature_col].median() if len(clean) > 0 else 0
-    correct = (
-        ((clean[feature_col] > median) & (clean[return_col] > 0)) |
-        ((clean[feature_col] <= median) & (clean[return_col] <= 0))
-    ).sum()
-    win_rate = (correct / len(clean) * 100) if len(clean) > 0 else 0
+    win_rate = directional_hit_rate(clean[feature_col], clean[return_col], corr)
     p_color  = GREEN if pvalue < 0.05 else RED
     direction = "positively" if corr > 0 else "negatively"
     horizon_label = return_col.replace("return_", "").replace("_pct", "").replace("d", "D")
@@ -1619,7 +1615,7 @@ def update_drift_section(company_selections, mktcap_tiers, sentiment, selected_t
         hovertemplate="%{x}: <b>%{y:+.2f}%</b><extra></extra>",
     ))
 
-    n = subset["filed_at"].nunique()
+    n = len(subset)
     annotations = [dict(text=f"n = {n} filings", xref="paper", yref="paper",
                         x=1, y=1.08, xanchor="right", yanchor="top", showarrow=False,
                         font=dict(family="JetBrains Mono", size=10, color=NEUTRAL))]
@@ -1830,12 +1826,7 @@ def update_charts(company_selections, mktcap_tiers, sentiment, feature, return_c
 
     corr, pvalue = (stats.spearmanr(clean[feature], clean[return_col])
                     if len(clean) > 3 else (0, 1))
-    median  = clean[feature].median() if len(clean) > 0 else 0
-    correct = (
-        ((clean[feature] > median) & (clean[return_col] > 0)) |
-        ((clean[feature] <= median) & (clean[return_col] <= 0))
-    ).sum()
-    win_rate = (correct / len(clean) * 100) if len(clean) > 0 else 0
+    win_rate = directional_hit_rate(clean[feature], clean[return_col], corr)
     p_color  = GREEN if pvalue < 0.05 else RED
 
     r_strength = "strong link" if abs(corr) > 0.5 else "moderate link" if abs(corr) > 0.3 else "weak link"

@@ -14,18 +14,17 @@ Do measurable changes in executive language in earnings press releases predict s
 
 ## Findings
 
-Analysis of **56 observations** across **18 companies** spanning 7 sectors (Technology, Finance, Healthcare, Energy, Retail, Industrial, Consumer) from **January 2024 – May 2026**:
+Research snapshot: **281 filings** from **18 companies**, **January 2024 – May 2026**. The live dashboard refreshes daily, so its numbers can differ. Full tables are in [`RESEARCH.md`](./RESEARCH.md).
 
 | Finding | Correlation | P-Value | Interpretation |
 |---|---|---|---|
-| Specificity Score → 30d Return | r = -0.36 | p = 0.007 ✓ | More precise language precedes lower returns — executives anchor expectations downward with specific numbers |
+| Specificity Score → 30d Return | r = -0.26 | p < 0.001 ✓ | Filings with more numbers per 1,000 words went with lower returns |
+| Same, normalized within company | r = -0.13 | p = 0.027 ✓ | Smaller, but holds against each company's own baseline |
 | AAPL Hedging → 30d Return | r = -0.70 | p = 0.017 ✓ | Apple's normally direct communication style: elevated hedging is a strong negative signal |
 | AAPL FinBERT Positive → 30d Return | r = +0.61 | p = 0.048 ✓ | Positive sentiment in Apple filings predicts positive near-term returns |
 | GOOGL Fog Index → 30d Return | r = -0.77 | p = 0.016 ✓ | Google's filings become linguistically denser before negative price moves |
 
-**Key insight:** Linguistic signals are company-specific, not universal. Each executive team has a distinct communication baseline — deviations from that baseline carry signal, raw scores do not. This motivates z-score normalization as a natural extension.
-
-**Honest limitations:** n=56 is insufficient for robust cross-sectional inference. Per-company samples (9–14 observations) are underpowered for generalization. Findings are directionally interesting but should be validated on a larger corpus before drawing strong conclusions.
+**Limitations:** correlations are in-sample, use raw (not market-adjusted) returns, and were not corrected for multiple comparisons. The per-company rows are exploratory (9–11 observations each). The reason behind the specificity result is unknown.
 
 ---
 
